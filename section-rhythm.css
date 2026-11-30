@@ -1,0 +1,18 @@
+/* Small editorial markers signal a new chapter while the silk remains continuous. */
+.story-section .overline,.features-section .overline,.privacy-section .overline,.faq-section .overline,.outro .overline{display:inline-flex;align-items:center;gap:10px;color:#527e6e;font-size:10px;letter-spacing:.13em;line-height:1.5}
+.story-section .overline::before,.features-section .overline::before,.privacy-section .overline::before,.faq-section .overline::before,.outro .overline::before{content:"";flex:none;width:7px;height:7px;border-radius:50%;background:#63a88c;box-shadow:0 0 0 4px rgba(102,174,143,.12)}
+.story-section .overline::after,.features-section .overline::after,.privacy-section .overline::after,.faq-section .overline::after,.outro .overline::after{content:"";flex:none;width:38px;height:1px;background:linear-gradient(90deg,rgba(76,142,116,.58),transparent)}
+.story-section .section-heading,.features-section .section-heading{margin-bottom:clamp(52px,6vw,78px)}
+.privacy-section .overline,.outro .overline{margin-bottom:25px}
+@media(max-width:800px){.story-section .section-heading,.features-section .section-heading{margin-bottom:45px}}
+@media(max-width:520px){.story-section .overline,.features-section .overline,.privacy-section .overline,.faq-section .overline,.outro .overline{gap:8px;font-size:9px;letter-spacing:.1em}.story-section .overline::after,.features-section .overline::after,.privacy-section .overline::after,.faq-section .overline::after,.outro .overline::after{width:26px}}
+/* Lead each chapter with the marker, then the heading and supporting content. */
+.has-reveal .section-heading[data-reveal]>*,.has-reveal .privacy-inner[data-reveal]>*,.has-reveal .faq-layout>div[data-reveal]:first-child>*,.has-reveal .outro-inner[data-reveal]>*{transition:opacity .72s cubic-bezier(.2,.7,.2,1),transform .85s cubic-bezier(.2,.7,.2,1);transition-delay:.04s}
+.has-reveal .section-heading[data-reveal]>h2,.has-reveal .privacy-inner[data-reveal]>h2,.has-reveal .faq-layout>div[data-reveal]:first-child>h2,.has-reveal .outro-inner[data-reveal]>h2{transition-delay:.14s}
+.has-reveal .section-heading[data-reveal]>p:last-child,.has-reveal .privacy-inner[data-reveal]>p:not(.overline),.has-reveal .outro-inner[data-reveal]>p:not(.overline){transition-delay:.24s}
+.has-reveal .privacy-inner[data-reveal]>.privacy-pills,.has-reveal .outro-inner[data-reveal]>.outro-actions{transition-delay:.32s}
+.has-reveal .section-heading[data-reveal]:not(.is-visible)>*,.has-reveal .privacy-inner[data-reveal]:not(.is-visible)>*,.has-reveal .faq-layout>div[data-reveal]:first-child:not(.is-visible)>*,.has-reveal .outro-inner[data-reveal]:not(.is-visible)>*{opacity:0;transform:translate3d(0,18px,0)}
+.has-reveal .feature-grid[data-reveal] .feature-card{transition:opacity .7s cubic-bezier(.2,.7,.2,1),translate .85s cubic-bezier(.2,.7,.2,1),transform .3s,box-shadow .3s,border-color .3s}
+.has-reveal .feature-grid[data-reveal] .feature-card:nth-child(2){transition-delay:.07s}.has-reveal .feature-grid[data-reveal] .feature-card:nth-child(3){transition-delay:.14s}.has-reveal .feature-grid[data-reveal] .feature-card:nth-child(4){transition-delay:.21s}
+.has-reveal .feature-grid[data-reveal]:not(.is-visible) .feature-card{opacity:0;translate:0 18px}
+@media(prefers-reduced-motion:reduce){.has-reveal .section-heading[data-reveal]>*,.has-reveal .privacy-inner[data-reveal]>*,.has-reveal .faq-layout>div[data-reveal]:first-child>*,.has-reveal .outro-inner[data-reveal]>*,.has-reveal .feature-grid[data-reveal] .feature-card{transition:none!important;opacity:1!important;transform:none!important;translate:none!important}}

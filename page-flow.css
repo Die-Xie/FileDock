@@ -1,0 +1,9 @@
+/* A shared field of soft, curved light links the sections as the page moves. */
+.story-section,.features-section,.privacy-section,.faq-section,.outro{position:relative;isolation:isolate}
+.page-flow-field{position:absolute;z-index:-1;inset:-22% 0 -22%;overflow:hidden;pointer-events:none}
+.page-flow-ribbon{position:absolute;inset:0;pointer-events:none}
+.page-flow-ribbon:first-child{background:radial-gradient(ellipse 64% 25% at 12% 40%,rgba(118,194,157,.21),transparent 75%),radial-gradient(ellipse 48% 21% at 90% 69%,rgba(150,212,186,.17),transparent 76%)}
+.page-flow-ribbon:last-child{background:radial-gradient(ellipse 54% 19% at 83% 27%,rgba(202,233,211,.32),transparent 76%),radial-gradient(ellipse 50% 23% at 18% 75%,rgba(185,226,204,.25),transparent 76%)}
+.story-section .page-flow-field{inset:-35% 0 -22%}
+.story-section .page-flow-ribbon:first-child{background:radial-gradient(ellipse 65% 30% at 18% 27%,rgba(113,194,158,.25),transparent 75%),radial-gradient(ellipse 56% 25% at 88% 67%,rgba(152,216,191,.2),transparent 75%)}
+@media(prefers-reduced-motion:reduce){.page-flow-ribbon{transform:none!important}.story-stage,.section-heading,.feature-art,.privacy-inner>h2,.faq-layout>div:first-child,.outro-inner>h2{translate:none!important}}

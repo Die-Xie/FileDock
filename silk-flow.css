@@ -1,0 +1,7 @@
+/* One shared decorative surface extends behind every section and the footer. */
+body{isolation:isolate;background:linear-gradient(125deg,#e4f2e9,#d4ecdf 54%,#edf7ed)}
+body>.silk-flow{position:fixed;z-index:-1;inset:0;width:100vw;height:100vh;display:block;pointer-events:none}
+main{background:transparent}
+.hero,.story-section,.features-section,.privacy-section,.faq-section,.outro,.footer{background:transparent}
+.hero:before,.hero:after{content:none}
+.hero-light,.page-flow-field{display:none}
