@@ -124,10 +124,11 @@ struct HubSelectionBackdrop: View {
     let selected: Bool
     let namespace: Namespace.ID
     var cornerRadius: CGFloat = 8
+    var fill: Color = .primary.opacity(0.12)
     var body: some View {
         if selected {
             RoundedRectangle(cornerRadius: cornerRadius)
-                .fill(Color.primary.opacity(0.12))
+                .fill(fill)
                 .matchedGeometryEffect(id: "selection", in: namespace)
                 .transition(.opacity)
                 .allowsHitTesting(false)

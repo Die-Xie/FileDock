@@ -5,21 +5,31 @@ import SwiftUI
 enum HubFileDropRegion: Hashable {
     case content, workspace(UUID), staging, airDrop, item(URL), tabViewport(UUID)
     case header, headerControls, headerMusic, colorLabel(Int)
+    case todoShortcut, todoTask(UUID), todoCreate, todoViewport
 
     func visibleFrame(in regions: [Self: CGRect]) -> CGRect {
         let frame = regions[self] ?? .zero
         if case .workspace(let id) = self, let viewport = regions[.tabViewport(id)] { return frame.intersection(viewport) }
-        return frame
+        switch self {
+        case .todoTask:
+            return regions[.todoViewport].map { frame.intersection($0) } ?? .null
+        default:
+            return frame
+        }
     }
 
     static func at(_ point: CGPoint, in regions: [Self: CGRect]) -> Self? {
         // Sharing is independent of tab/content semantics, including at any
         // transient overlap while header geometry is being remeasured.
         if regions[.airDrop]?.contains(point) == true { return .airDrop }
+        if let ball = regions[.todoCreate], ball.contains(point) {
+            let radius = min(ball.width, ball.height) / 2
+            if hypot(point.x - ball.midX, point.y - ball.midY) <= radius { return .todoCreate }
+        }
         // Header destinations take priority over the content only at boundaries.
         for region in regions.keys {
             switch region {
-            case .workspace, .staging, .colorLabel:
+            case .workspace, .staging, .colorLabel, .todoShortcut, .todoTask:
                 if region.visibleFrame(in: regions).contains(point) { return region }
             default: break
             }
@@ -38,7 +48,7 @@ struct HubFileDropRegionKey: PreferenceKey {
 }
 
 struct HubFileDropPlan {
-    enum Action { case move, copy, reference, reorder, groupedReorderBlocked, airDrop, createWorkspace, colorLabel, colorLabelMove, colorLabelCopy }
+    enum Action { case move, copy, reference, reorder, groupedReorderBlocked, airDrop, createWorkspace, colorLabel, colorLabelMove, colorLabelCopy, todoAttach, todoCreate }
     var workspaceID: UUID?
     var directory: URL?
     var item: URL?
@@ -65,6 +75,8 @@ struct HubFileDropFeedback: Equatable {
         case .groupedReorderBlocked: return L("调整顺序")
         case .airDrop: return L("通过 AirDrop 发送")
         case .createWorkspace: return L("创建标签")
+        case .todoAttach: return L("附加到待办")
+        case .todoCreate: return L("创建待办")
         case .colorLabel, .colorLabelMove, .colorLabelCopy: return L("设置颜色标签")
         }
     }
@@ -77,11 +89,15 @@ struct HubFileDropFeedback: Equatable {
         case .groupedReorderBlocked: return "nosign"
         case .airDrop: return "airplayaudio"
         case .createWorkspace: return "folder.badge.plus"
+        case .todoAttach: return "paperclip"
+        case .todoCreate: return "doc.badge.plus"
         case .colorLabel, .colorLabelMove, .colorLabelCopy: return "tag"
         }
     }
     var prompt: String {
         if action == .groupedReorderBlocked { return L("只能在同一群组内调整顺序") }
+        if action == .todoAttach { return L("松开以附加到「\(title)」") }
+        if action == .todoCreate { return L("松开以创建待办") }
         if action == .createWorkspace { return L("松开以将文件夹添加为标签 · 数量：\(count)") }
         if action == .colorLabel { return L("松开以设置 \(count) 项的颜色标签：\(title)") }
         if action == .colorLabelMove { return L("松开以移入并设色 \(count) 项 · \(title)；当前文件夹内仅设色") }

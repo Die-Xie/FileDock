@@ -99,6 +99,8 @@ struct HubSettings: Codable, Equatable {
     var clickWakeWhenSuppressed: Bool? = false
     var stagingWorkspaceID: UUID? = nil
     var stagingEnabled: Bool? = true
+    var todoShortcutEnabled: Bool? = nil
+    var resolvedTodoShortcutEnabled: Bool { todoShortcutEnabled ?? false }
     var airDropEnabled: Bool? = true
     var foldersFirst: Bool? = false
     // Grouping changes presentation only; it never overwrites manual order.
@@ -736,8 +738,10 @@ private enum HubFileModelUndoChange {
         bindFavoriteWorkspaceIfNeeded()
         HubLocalization.select(settings.resolvedLanguage)
         let initial = availableWorkspaces.first(where: { $0.id == selectedWorkspaceID }) ?? availableWorkspaces.first
-        selectedWorkspaceID = initial?.id
-        currentURL = initial?.mode == .folder ? initial?.rootURL : nil
+        if !isTodoWorkspace {
+            selectedWorkspaceID = initial?.id
+            currentURL = initial?.mode == .folder ? initial?.rootURL : nil
+        }
         if let root = currentURL { history = [root]; historyIndex = 0 }
         readyToSave = true
         refresh()
@@ -787,6 +791,10 @@ private enum HubFileModelUndoChange {
     }
     var isStagingWorkspace: Bool { stagingWorkspace?.id == selectedWorkspaceID && selectedWorkspaceID != nil }
     var isStagingRoot: Bool { isStagingWorkspace && currentURL == nil }
+    var isTodoWorkspace: Bool { selectedWorkspaceID == HubShortcutItem.todo.dragID }
+    var todoStorageURL: URL {
+        configurationURL.deletingPathExtension().appendingPathExtension("todos.json")
+    }
     private var availableWorkspaces: [Workspace] {
         let stagingID = stagingWorkspace?.id
         let recentID = fixedRecentWorkspace?.id
@@ -809,6 +817,7 @@ private enum HubFileModelUndoChange {
             case .airDrop: return settings.resolvedAirDropEnabled
             case .recents: return fixedRecentWorkspace != nil
             case .staging: return settings.resolvedStagingEnabled
+            case .todo: return settings.resolvedTodoShortcutEnabled
             }
         }
     }
@@ -1005,6 +1014,11 @@ private enum HubFileModelUndoChange {
         let wasDeferringSelection = deferringWorkspaceSelectionSave
         deferringWorkspaceSelectionSave = true
         defer { deferringWorkspaceSelectionSave = wasDeferringSelection; endPersistenceTransaction() }
+        if id == HubShortcutItem.todo.dragID {
+            guard settings.resolvedTodoShortcutEnabled, !isTodoWorkspace else { return }
+            clearWorkspaceSelection(selecting: id)
+            return
+        }
         guard let workspace = availableWorkspaces.first(where: { $0.id == id }) else { return }
         stopRecentFiles()
         selectedWorkspaceID = id
@@ -1017,10 +1031,11 @@ private enum HubFileModelUndoChange {
     }
 
     func nextWorkspace(_ delta: Int = 1) {
-        let choices = availableWorkspaces
-        guard !choices.isEmpty else { return }
-        let index = choices.firstIndex(where: { $0.id == selectedWorkspaceID }) ?? 0
-        selectWorkspace(choices[(index + delta % choices.count + choices.count) % choices.count].id)
+        var ids = availableWorkspaces.map(\.id)
+        if settings.resolvedTodoShortcutEnabled { ids.append(HubShortcutItem.todo.dragID) }
+        guard !ids.isEmpty else { return }
+        let index = selectedWorkspaceID.flatMap { ids.firstIndex(of: $0) } ?? 0
+        selectWorkspace(ids[(index + delta % ids.count + ids.count) % ids.count])
     }
 
     /// A disabled virtual workspace keeps its saved data, but cannot keep a
@@ -1028,10 +1043,20 @@ private enum HubFileModelUndoChange {
     private func selectFallbackWorkspace(at index: Int = 0) {
         let choices = availableWorkspaces
         if !choices.isEmpty { selectWorkspace(choices[min(max(0, index), choices.count - 1)].id) }
+        else if settings.resolvedTodoShortcutEnabled { selectWorkspace(HubShortcutItem.todo.dragID) }
         else { clearWorkspaceSelection() }
     }
 
-    private func clearWorkspaceSelection() {
+    func setTodoShortcutVisible(_ visible: Bool) {
+        guard visible != settings.resolvedTodoShortcutEnabled else { return }
+        beginPersistenceTransaction()
+        defer { endPersistenceTransaction() }
+        settings.todoShortcutEnabled = visible
+        if visible { selectWorkspace(HubShortcutItem.todo.dragID) }
+        else if isTodoWorkspace { selectFallbackWorkspace() }
+    }
+
+    private func clearWorkspaceSelection(selecting id: UUID? = nil) {
         invalidateBackgroundRefresh()
         stopRecentFiles()
         retryDirectoryNavigation = nil
@@ -1039,7 +1064,7 @@ private enum HubFileModelUndoChange {
         canonicalDirectoryPath = nil
         directoryLoadMessage = nil
         recentRecords = []
-        selectedWorkspaceID = nil; currentURL = nil
+        selectedWorkspaceID = id; currentURL = nil
         entries = []; selectedIDs = []; search = ""
         history = []; historyIndex = -1
     }
@@ -1911,6 +1936,7 @@ private enum HubFileModelUndoChange {
     }
 
     private func refresh(reportErrors: Bool = false, selectingDrop: DropSelectionRequest?) {
+        guard !isTodoWorkspace else { return }
         guard selectedWorkspace != nil else { clearWorkspaceSelection(); return }
         var selection = selectingDrop.flatMap { $0.context == dropSelectionContext ? $0 : nil }
         invalidateBackgroundRefresh()
@@ -2812,10 +2838,13 @@ private enum HubFileModelUndoChange {
             state.workspaces[index].directoryOrders = nil
         }
         guard state.version == 1, state.workspaces.count <= Self.maximumWorkspaces, Set(state.workspaces.map(\.id)).count == state.workspaces.count,
+              !state.workspaces.contains(where: { $0.id == HubShortcutItem.todo.dragID }),
               state.workspaces.allSatisfy({ ($0.rootPath == nil || $0.rootPath!.hasPrefix("/")) && $0.referencePaths.count <= Self.maximumReferences && $0.referencePaths.allSatisfy { $0.hasPrefix("/") } }) else { throw HubFileError.corruptConfig }
         fileDropUndoStack.removeAll(); fileOperationRedoStack.removeAll()
         workspaces = state.workspaces
-        selectedWorkspaceID = state.workspaces.contains(where: { $0.id == state.selectedWorkspaceID }) ? state.selectedWorkspaceID : state.workspaces.first?.id
+        let savedTodo = state.settings.resolvedTodoShortcutEnabled && state.selectedWorkspaceID == HubShortcutItem.todo.dragID
+        selectedWorkspaceID = savedTodo || state.workspaces.contains(where: { $0.id == state.selectedWorkspaceID })
+            ? state.selectedWorkspaceID : state.workspaces.first?.id
         settings = state.settings
         settings.normalize()
         if settings.resolvedRecentShortcutEnabled && recentWorkspace == nil { settings.recentShortcutEnabled = false }
@@ -2843,7 +2872,7 @@ private enum HubFileModelUndoChange {
                 bookmarkData[url.path] = renewed
             }
         }
-        if !availableWorkspaces.contains(where: { $0.id == selectedWorkspaceID }) {
+        if !isTodoWorkspace && !availableWorkspaces.contains(where: { $0.id == selectedWorkspaceID }) {
             selectedWorkspaceID = availableWorkspaces.first?.id
         }
     }
@@ -2986,7 +3015,8 @@ private enum HubFileModelUndoChange {
         defer { readyToSave = wasReady }
         try apply(data: data)
         invalidateBackgroundRefresh()
-        if let id = selectedWorkspaceID { selectWorkspace(id) }
+        if isTodoWorkspace { clearWorkspaceSelection(selecting: HubShortcutItem.todo.dragID) }
+        else if let id = selectedWorkspaceID { selectWorkspace(id) }
         else { clearWorkspaceSelection() }
         readyToSave = wasReady
         persistIfReady()

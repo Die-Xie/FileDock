@@ -21,7 +21,7 @@ final class HubPanel: NSPanel {
         hubDelegate?.hidePanel()
     }
     private var canHandleFileClipboard: Bool {
-        isKeyWindow && attachedSheet == nil && NSApp.modalWindow == nil &&
+        isKeyWindow && clipboardModel?.isTodoWorkspace != true && attachedSheet == nil && NSApp.modalWindow == nil &&
             !HubInlinePreviewFocus.contains(firstResponder) && !(firstResponder is NSTextView) &&
             !HubFileDragState.isDragging && !HubWorkspaceDragState.isDragging && !HubMarqueeSelectionState.isSelecting
     }
@@ -62,6 +62,8 @@ final class HubPanel: NSPanel {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @preconcurrency QLPreviewPanelDataSource, QLPreviewPanelDelegate {
     private var model: HubModel!
+    private var todos: HubTodoStore!
+    private var todoReminders: HubTodoReminders?
     private var music: HubQQMusicController!
     private let sharing = HubAirDropController()
     private let sharingWindows = HubSharingWindowSuspension()
@@ -128,7 +130,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @pre
             return URL(fileURLWithPath: CommandLine.arguments[index + 1])
         }
         model = HubModel(storageURL: fixture, demo: demo)
-        model.externalFileWorkInProgress = { HubImportActivity.isBusy }
+        todos = HubTodoStore(url: model.todoStorageURL)
+        model.externalFileWorkInProgress = { [weak self] in HubImportActivity.isBusy || self?.todos.attaching == true }
         sharing.onError = { [weak self] in self?.model.errorMessage = $0 }
         sharing.presentationStateDidChange = { [weak self] in self?.setSharingPresentation($0) }
         sharing.$state.sink { [weak self] state in
@@ -142,7 +145,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @pre
         }
         updater.filesBusy = { [weak self] in
             guard let self else { return false }
-            return self.model.stagingTransferInProgress || self.model.fileOperationsInProgress > 0 || self.sharing.isBusy ||
+            return self.todos.attaching || self.todoReminders?.isSynchronizing == true || self.model.stagingTransferInProgress || self.model.fileOperationsInProgress > 0 || self.sharing.isBusy ||
                 HubImportActivity.isBusy || HubFileDragState.isDragging || HubWorkspaceDragState.isDragging ||
                 HubMarqueeSelectionState.isSelecting || HubWindowPresentation.isPresentingDialog || NSApp.modalWindow != nil || NSApp.windows.contains { $0.attachedSheet != nil }
         }
@@ -161,6 +164,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @pre
         configureHotKeys()
         configureNotifications()
         configureKeyboard()
+        if fixture == nil && !demo { configureTodoReminders() }
         if let monitor = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown, handler: { [weak self] event in self?.wakeFromTriggerClick(event) }) { triggerClickMonitors.append(monitor) }
         if let monitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown, handler: { [weak self] event in self?.wakeFromTriggerClick(event); return event }) { triggerClickMonitors.append(monitor) }
         model.$settings.sink { [weak self] _ in
@@ -199,7 +203,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @pre
         panel.hasShadow = true
         panel.isMovableByWindowBackground = false
         let root = HubView(model: model, presentation: presentation, music: music, onSettings: { [weak self] in self?.showSettings() },
-                           onClose: { [weak self] in self?.hidePanel() })
+                           onClose: { [weak self] in self?.hidePanel() }, todos: todos)
         surface = HubNotchSurface(contentView: NSHostingView(rootView: root))
         panel.contentView = surface
         surface.configure(attached: false, sourceWidth: 186, bodyColor: bodyColor, reduceMotion: reduceMotion)
@@ -404,6 +408,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @pre
         statusItem?.isVisible = true
     }
 
+    private func configureTodoReminders() {
+        let reminders = HubTodoReminders()
+        todoReminders = reminders
+        reminders.openTask = { [weak self] id in
+            guard let self, self.todos.task(id) != nil else { return }
+            self.model.setTodoShortcutVisible(true)
+            self.model.selectWorkspace(HubShortcutItem.todo.dragID)
+            self.todos.revealRequest = .init(id: id)
+            self.showPanel(atCursor: false)
+        }
+        reminders.onFailure = { [weak self] in
+            self?.todos.message = L("部分待办提醒未能安排，请检查系统通知设置。")
+        }
+        todos.remindersChanged = { [weak self] in self?.updateTodoReminders() }
+        reminders.start()
+        updateTodoReminders()
+        notificationTokens.append(NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.updateTodoReminders() }
+        })
+        notificationTokens.append(NotificationCenter.default.addObserver(forName: .NSSystemTimeZoneDidChange, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.updateTodoReminders() }
+        })
+    }
+
+    private func updateTodoReminders() {
+        guard !todos.loadFailed else { return }
+        todoReminders?.synchronize(HubTodoStore.reminderPlan(todos.tasks))
+    }
+
     private func configureNotifications() {
         for name in [NSMenu.didEndTrackingNotification, Notification.Name("HubPanelFilterInteraction")] {
             notificationTokens.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
@@ -536,6 +569,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @pre
             switchWorkspace(character == "[" ? -1 : 1); return true
         }
         if HubInlinePreviewFocus.contains(panel.firstResponder) || panel.firstResponder is NSTextView { return false }
+        if model.isTodoWorkspace {
+            if event.keyCode == UInt16(kVK_Escape) { hidePanel(); return true }
+            if event.window === panel, event.keyCode == UInt16(kVK_ANSI_Z),
+               flags.intersection([.command, .control, .option, .shift]) == .command, todos.undoTitle != nil {
+                todos.undoLastChange()
+                return true
+            }
+            return false
+        }
         if event.window === panel, event.keyCode == UInt16(kVK_ANSI_Z),
            flags.intersection([.command, .control, .option, .shift]) == .command {
             return model.undoLastFileDrop()
@@ -1367,10 +1409,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @pre
         // File transfers run off-main. Quitting (including install-on-quit)
         // waits for actual writes instead of terminating halfway through a move.
         sharing.cancelPreparation()
-        guard model != nil, model.fileOperationsInProgress > 0 || model.stagingTransferInProgress || HubImportActivity.isBusy || sharing.isBusy else { return .terminateNow }
+        guard model != nil, hasPendingWrites else { return .terminateNow }
         if pendingTermination == nil {
             pendingTermination = Task { [weak self] in
-                while let self, self.model.fileOperationsInProgress > 0 || self.model.stagingTransferInProgress || HubImportActivity.isBusy || self.sharing.isBusy {
+                while let self, self.hasPendingWrites {
                     do { try await Task.sleep(nanoseconds: 100_000_000) } catch { return }
                 }
                 guard self != nil, !Task.isCancelled else { return }
@@ -1378,6 +1420,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @pre
             }
         }
         return .terminateLater
+    }
+
+    private var hasPendingWrites: Bool {
+        model.fileOperationsInProgress > 0 || model.stagingTransferInProgress || HubImportActivity.isBusy ||
+            sharing.isBusy || todos.attaching || todoReminders?.isSynchronizing == true
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }

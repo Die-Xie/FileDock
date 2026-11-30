@@ -32,6 +32,7 @@ import Foundation
         try orderAndNavigation(root)
         try favoriteVisibility(root)
         try favoriteOnlyAndAdmission(root)
+        try todoVisibility(root)
         print("PASS: shortcut order normalization/migration/stable identities, visible-only reorder and hidden slots, favorite hiding/cancellation/reuse/capacity")
     }
 
@@ -41,12 +42,12 @@ import Foundation
     }
 
     @MainActor private static func normalizationAndMigration(_ root: URL) throws {
-        let defaults: [HubShortcutItem] = [.favorite, .airDrop, .recents, .staging]
+        let defaults: [HubShortcutItem] = [.favorite, .airDrop, .recents, .staging, .todo]
         precondition(HubSettings().resolvedShortcutOrder == defaults)
         precondition(HubShortcutItem.normalized([]) == defaults && HubShortcutItem.normalized(["unknown"]) == defaults)
-        precondition(HubShortcutItem.normalized(["staging", "staging", "unknown", "favorite"]) == [.staging, .favorite, .airDrop, .recents])
+        precondition(HubShortcutItem.normalized(["staging", "staging", "unknown", "favorite"]) == [.staging, .favorite, .airDrop, .recents, .todo])
         let ids = HubShortcutItem.allCases.map(\.dragID)
-        precondition(Set(ids).count == 4 && HubShortcutItem.allCases.allSatisfy { HubShortcutItem(rawValue: $0.rawValue)?.dragID == $0.dragID })
+        precondition(Set(ids).count == 5 && HubShortcutItem.allCases.allSatisfy { HubShortcutItem(rawValue: $0.rawValue)?.dragID == $0.dragID })
         precondition(HubShortcutItem.favorite.dragID.uuidString == "3E8D642C-BD2F-4D73-813E-000000000001")
         let storage = root.appendingPathComponent("migration.json"), model = makeModel(root.appendingPathComponent("migration.json"))
         var payload = try configuration(storage), settings = payload["settings"] as! [String: Any]
@@ -56,9 +57,9 @@ import Foundation
         settings["shortcutOrder"] = ["recents", "invalid", "recents", "airDrop"]
         payload["settings"] = settings
         try model.importConfiguration(data: JSONSerialization.data(withJSONObject: payload))
-        precondition(model.settings.shortcutOrder == ["recents", "airDrop", "favorite", "staging"])
+        precondition(model.settings.shortcutOrder == ["recents", "airDrop", "favorite", "staging", "todo"])
         let restored = makeModel(storage)
-        precondition(restored.settings.resolvedShortcutOrder == [.recents, .airDrop, .favorite, .staging])
+        precondition(restored.settings.resolvedShortcutOrder == [.recents, .airDrop, .favorite, .staging, .todo])
     }
 
     @MainActor private static func orderAndNavigation(_ root: URL) throws {
@@ -67,7 +68,7 @@ import Foundation
         let initialCount = model.workspaces.count
         precondition(model.visibleShortcutItems == [.favorite, .airDrop, .staging] && model.stagingWorkspace == nil)
         model.setRecentShortcutVisible(true)
-        precondition(model.workspaces.count == initialCount + 1 && model.visibleShortcutItems == HubShortcutItem.defaultOrder)
+        precondition(model.workspaces.count == initialCount + 1 && model.visibleShortcutItems == HubShortcutItem.defaultOrder.filter { $0 != .todo })
         model.search = "unchanged"
         let selection = model.selectedWorkspaceID, workspaces = model.workspaces, starts = recent.starts, stops = recent.stops
         let writes = model.configurationWriteCount
@@ -80,14 +81,14 @@ import Foundation
         precondition(model.configurationWriteCount == reorderedWrites, "No-op and foreign workspace identities cannot persist shortcut reorders")
         model.settings.airDropEnabled = false
         model.reorderShortcut(sourceID: HubShortcutItem.recents.dragID, targetID: HubShortcutItem.staging.dragID, after: false)
-        precondition(model.settings.resolvedShortcutOrder == [.recents, .staging, .airDrop, .favorite],
+        precondition(model.settings.resolvedShortcutOrder == [.recents, .staging, .airDrop, .favorite, .todo],
                      "Reorder only the visible slots; hidden AirDrop keeps its position")
         let hiddenWrites = model.configurationWriteCount
         model.reorderShortcut(sourceID: HubShortcutItem.airDrop.dragID, targetID: HubShortcutItem.favorite.dragID, after: true)
         model.reorderShortcut(sourceID: HubShortcutItem.favorite.dragID, targetID: HubShortcutItem.airDrop.dragID, after: true)
         precondition(model.configurationWriteCount == hiddenWrites, "Neither hidden sources nor hidden destinations can reorder")
         model.reorderShortcut(sourceID: HubShortcutItem.recents.dragID, targetID: HubShortcutItem.favorite.dragID, after: true)
-        precondition(model.settings.resolvedShortcutOrder == [.staging, .favorite, .airDrop, .recents])
+        precondition(model.settings.resolvedShortcutOrder == [.staging, .favorite, .airDrop, .recents, .todo])
         precondition(model.selectedWorkspaceID == selection && model.workspaces == workspaces && model.search == "unchanged"
                      && recent.starts == starts && recent.stops == stops,
                      "Toolbar reordering cannot navigate, restart queries, or mutate workspace data")
@@ -185,6 +186,29 @@ import Foundation
         capped.settings.favoriteWorkspaceID = capped.workspaces[0].id
         capped.setFavoriteShortcutVisible(true)
         precondition(capped.fixedFavoriteWorkspace?.id == workspaces[0].id && capped.workspaces.count == HubModel.maximumWorkspaces)
+    }
+
+    @MainActor private static func todoVisibility(_ root: URL) throws {
+        let storage = root.appendingPathComponent("with-todo.json"), model = makeModel(storage)
+        let original = model.selectedWorkspaceID
+        precondition(!model.settings.resolvedTodoShortcutEnabled)
+        let savedWorkspaces = model.workspaces
+        model.setTodoShortcutVisible(true)
+        precondition(model.isTodoWorkspace && model.visibleShortcutItems.contains(.todo) && model.workspaces == savedWorkspaces)
+        precondition(model.todoStorageURL == root.appendingPathComponent("with-todo.todos.json"))
+        model.reorderShortcut(sourceID: HubShortcutItem.todo.dragID, targetID: HubShortcutItem.favorite.dragID, after: false)
+        precondition(model.visibleShortcutItems.first == .todo)
+        model.refresh()
+        let restored = makeModel(storage)
+        precondition(restored.isTodoWorkspace && restored.visibleShortcutItems.first == .todo)
+        restored.nextWorkspace()
+        precondition(restored.selectedWorkspaceID == original)
+        restored.nextWorkspace(-1)
+        precondition(restored.isTodoWorkspace)
+        restored.setTodoShortcutVisible(false)
+        restored.selectWorkspace(HubShortcutItem.todo.dragID)
+        precondition(!restored.isTodoWorkspace && restored.workspaces == savedWorkspaces &&
+                     !restored.visibleShortcutItems.contains(.todo))
     }
 
     private static func configuration(_ url: URL) throws -> [String: Any] {

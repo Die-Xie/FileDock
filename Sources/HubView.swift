@@ -107,6 +107,7 @@ struct HubView: View {
     @Namespace private var viewModeSelection
     var onSettings: () -> Void
     var onClose: () -> Void
+    var todos: HubTodoStore? = nil
     var onFileDropFeedbackChanged: ((HubFileDropFeedback?) -> Void)? = nil
     @State private var editingWorkspace: Workspace?
     @State private var folderStyleEntry: FileEntry?
@@ -119,6 +120,7 @@ struct HubView: View {
     @State private var showsAirDropHint = false
     @State private var fileDropTarget: URL?
     @State private var fileDropFeedback: HubFileDropFeedback?
+    @State private var todoDropTarget = HubTodoDropTarget.idle
     @State private var nativeColorDropHint: (label: HubFinderLabel, text: String)?
     @State private var contentDropSize: CGSize = .zero
     @State private var workspaceHover = HubWorkspaceHoverController()
@@ -140,53 +142,23 @@ struct HubView: View {
             workspaceBar
                 .transformAnchorPreference(key: HubHeaderDragRegionKey.self, value: .bounds) { $0[.header] = $1 }
             Divider().opacity(0.55)
-            browserBar
-            Divider().opacity(0.45)
-            if let message = model.directoryLoadMessage {
-                HStack(spacing: 10) {
-                    Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
-                    Text(message).font(.caption).fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 0)
-                    Button(L("重试")) { model.retryDirectoryLoad() }.controlSize(.small)
-                }.padding(.horizontal, 16).padding(.vertical, 8)
-            }
-            if let notice = model.dropUndoNotice {
-                HStack(spacing: 10) {
-                    Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
-                    Text(notice).font(.caption).lineLimit(2)
-                    Spacer(minLength: 0)
-                    Button { model.dropUndoNotice = nil } label: {
-                        Image(systemName: "xmark")
-                    }.buttonStyle(.plain).accessibilityLabel(L("关闭"))
-                }.padding(.horizontal, 16).padding(.vertical, 8)
-            }
-            if model.isStagingRoot { stagingActions }
-            content
-                // Keep the surrounding viewport's existing window-layout
-                // transition, without interpolating the file rows themselves.
-                .transaction { $0.animation = nil; $0.disablesAnimations = true }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .modifier(HubContentRevealModifier(revisions: model.$contentRevision.eraseToAnyPublisher(),
-                    filterRevisions: model.$filterRevision.eraseToAnyPublisher(),
-                    enabled: interfaceMotion.enabled && !presentation.windowResizing && renameEntry == nil,
-                    speed: model.settings.resolvedAnimationSpeed))
-                .overlay(alignment: .topTrailing) {
-                    activityIndicator
+            if model.isTodoWorkspace, let todos {
+                let dropMotion = HubInterfaceMotion(enabled: !reduceMotion && presentation.previewVisible &&
+                    !presentation.surfaceAnimating && !presentation.windowResizing && !presentation.layoutChanging,
+                    speed: model.settings.resolvedAnimationSpeed)
+                HubTodoView(store: todos, isPresented: presentation.previewVisible, dropTarget: todoDropTarget,
+                            dropMotion: dropMotion, hoverDelay: model.settings.switchDelay,
+                            hoverEnabled: model.settings.resolvedHoverSwitchingEnabled &&
+                                !presentation.defersFileRendering && !presentation.windowResizing && !workspaceReordering,
+                            musicBar: { bottomMusicBar }) {
+                    iconButton("arrow.clockwise", L("刷新")) { todos.reload() }
+                    windowControls
                 }
-                .overlay(RoundedRectangle(cornerRadius: 10).stroke(dropTargeted && fileDropFeedback == nil && !model.isRecentsRoot ? Color.accentColor : .clear, lineWidth: 2).padding(4))
-                .background(GeometryReader { geometry in Color.clear.preference(key: HubContentDropSizeKey.self, value: geometry.size) })
-                .onPreferenceChange(HubContentDropSizeKey.self) { contentDropSize = $0 }
-                .onDrop(of: [hubFileDragType, .fileURL, .image, .url, .item], delegate: HubContentFileDropDelegate(
-                    size: contentDropSize, types: [hubFileDragType, .fileURL, .image, .url, .item],
-                    targeted: { dropTargeted = $0 }, receive: { receiveDrop($0, destination: model.currentURL) },
-                    accepts: { !model.groupingActive || model.colorLabelFilter != nil || !(HubFileDragState.current.map { HubFileDragData.shouldReorder($0, in: fileDragContext) } ?? false) }))
-                .transformAnchorPreference(key: HubFileDropRegionKey.self, value: .bounds) { regions, anchor in regions[.content] = anchor }
-            Divider().opacity(0.45)
-            if embeddedMusicLayout.placement == .bottom {
-                HubQQMusicBar(controller: music, isPresented: presentation.previewVisible)
-                Divider().opacity(0.45)
+                .modifier(HubContentRevealModifier(enabled: interfaceMotion.enabled,
+                    speed: model.settings.resolvedAnimationSpeed, revealsOnAppear: true))
+            } else {
+                fileBrowser
             }
-            footer
         }
         .font(.system(size: model.settings.fontSize))
         .environment(\.locale, model.settings.resolvedLanguage.locale)
@@ -205,7 +177,9 @@ struct HubView: View {
                 let regions = anchors.mapValues { geometry[$0] }
                 nativeWorkspaceReorderDrop(regions: regions, size: geometry.size)
                     .frame(width: geometry.size.width, height: geometry.size.height)
-                if let feedback = fileDropFeedback { feedback.overlay(in: geometry.size) }
+                if let feedback = fileDropFeedback, !model.isTodoWorkspace || (feedback.action != .todoCreate && feedback.action != .todoAttach) {
+                    feedback.overlay(in: geometry.size)
+                }
             }
         }
         .overlayPreferenceValue(HubShortcutReorderRegionKey.self) { regions in
@@ -256,6 +230,7 @@ struct HubView: View {
             presentation.setFileDragActive(false)
             workspaceSpringLoader.cancel()
             fileDropTarget = nil
+            setTodoDropTarget(.idle)
             updateFileDropFeedback(nil)
             dropTargeted = false
             stagingDropTargeted = false
@@ -335,6 +310,60 @@ struct HubView: View {
         .alert(L("操作未完成"), isPresented: Binding(get: { model.errorMessage != nil }, set: { if !$0 { model.errorMessage = nil } })) {
             Button(L("好")) { model.errorMessage = nil }
         } message: { Text(model.errorMessage ?? "") }
+    }
+
+    @ViewBuilder private var fileBrowser: some View {
+        browserBar
+        Divider().opacity(0.45)
+        if let message = model.directoryLoadMessage {
+            HStack(spacing: 10) {
+                Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
+                Text(message).font(.caption).fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+                Button(L("重试")) { model.retryDirectoryLoad() }.controlSize(.small)
+            }.padding(.horizontal, 16).padding(.vertical, 8)
+        }
+        if let notice = model.dropUndoNotice {
+            HStack(spacing: 10) {
+                Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
+                Text(notice).font(.caption).lineLimit(2)
+                Spacer(minLength: 0)
+                Button { model.dropUndoNotice = nil } label: {
+                    Image(systemName: "xmark")
+                }.buttonStyle(.plain).accessibilityLabel(L("关闭"))
+            }.padding(.horizontal, 16).padding(.vertical, 8)
+        }
+        if model.isStagingRoot { stagingActions }
+        content
+            // Keep the surrounding viewport's existing window-layout
+            // transition, without interpolating the file rows themselves.
+            .transaction { $0.animation = nil; $0.disablesAnimations = true }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .modifier(HubContentRevealModifier(revisions: model.$contentRevision.eraseToAnyPublisher(),
+                filterRevisions: model.$filterRevision.eraseToAnyPublisher(),
+                enabled: interfaceMotion.enabled && !presentation.windowResizing && renameEntry == nil,
+                speed: model.settings.resolvedAnimationSpeed))
+            .overlay(alignment: .topTrailing) {
+                activityIndicator
+            }
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(dropTargeted && fileDropFeedback == nil && !model.isRecentsRoot ? Color.accentColor : .clear, lineWidth: 2).padding(4))
+            .background(GeometryReader { geometry in Color.clear.preference(key: HubContentDropSizeKey.self, value: geometry.size) })
+            .onPreferenceChange(HubContentDropSizeKey.self) { contentDropSize = $0 }
+            .onDrop(of: [hubFileDragType, .fileURL, .image, .url, .item], delegate: HubContentFileDropDelegate(
+                size: contentDropSize, types: [hubFileDragType, .fileURL, .image, .url, .item],
+                targeted: { dropTargeted = $0 }, receive: { receiveDrop($0, destination: model.currentURL) },
+                accepts: { !model.groupingActive || model.colorLabelFilter != nil || !(HubFileDragState.current.map { HubFileDragData.shouldReorder($0, in: fileDragContext) } ?? false) }))
+            .transformAnchorPreference(key: HubFileDropRegionKey.self, value: .bounds) { regions, anchor in regions[.content] = anchor }
+        Divider().opacity(0.45)
+        bottomMusicBar
+        footer
+    }
+
+    @ViewBuilder private var bottomMusicBar: some View {
+        if embeddedMusicLayout.placement == .bottom {
+            HubQQMusicBar(controller: music, isPresented: presentation.previewVisible)
+            Divider().opacity(0.45)
+        }
     }
 
     private var interfaceMotion: HubInterfaceMotion {
@@ -599,6 +628,20 @@ struct HubView: View {
                         HubMenuButton(L("隐藏最近使用快捷入口"), systemImage: "eye.slash") { model.setRecentShortcutVisible(false) }
                     }
             }
+        case .todo:
+            Button { activateShortcut(.todo) } label: {
+                HubWorkspaceShortcutLabel(symbol: "checkmark.circle", selected: model.isTodoWorkspace,
+                    targeted: workspaceSpringLoader.target == item.dragID)
+            }
+            .buttonStyle(.plain).help(L("待办 · 拖入文件创建待办"))
+            .accessibilityLabel(L("待办"))
+            .anchorPreference(key: HubFileDropRegionKey.self, value: .bounds) { [.todoShortcut: $0] }
+            .onContinuousHover(coordinateSpace: .local) {
+                shortcutHover($0, key: item.dragID, action: { model.selectWorkspace(item.dragID) })
+            }
+            .contextMenu {
+                HubMenuButton(L("隐藏待办入口"), systemImage: "eye.slash") { model.setTodoShortcutVisible(false) }
+            }
         case .staging:
             if model.settings.resolvedStagingEnabled {
                 Button { activateShortcut(.staging) } label: {
@@ -643,6 +686,7 @@ struct HubView: View {
         case .airDrop: return "AirDrop"
         case .recents: return model.fixedRecentWorkspace.map { model.displayName(for: $0) } ?? L("最近使用")
         case .staging: return L("暂存区")
+        case .todo: return L("待办")
         }
     }
 
@@ -652,6 +696,7 @@ struct HubView: View {
         case .airDrop: return "airplayaudio"
         case .recents: return "clock"
         case .staging: return model.stagedURLs.isEmpty ? "tray" : "tray.full.fill"
+        case .todo: return "checkmark.circle"
         }
     }
 
@@ -670,6 +715,7 @@ struct HubView: View {
         case .recents:
             if let recent = model.fixedRecentWorkspace { model.selectWorkspace(recent.id) }
         case .staging: model.openStagingWorkspace()
+        case .todo: model.selectWorkspace(item.dragID)
         }
     }
 
@@ -733,6 +779,7 @@ struct HubView: View {
         if model.fixedFavoriteWorkspace?.id == selected { return HubShortcutItem.favorite.dragID }
         if model.fixedRecentWorkspace?.id == selected { return HubShortcutItem.recents.dragID }
         if model.isStagingWorkspace { return HubShortcutItem.staging.dragID }
+        if model.isTodoWorkspace { return HubShortcutItem.todo.dragID }
         return nil
     }
 
@@ -776,6 +823,9 @@ struct HubView: View {
             Toggle(L("显示文件暂存区"), isOn: Binding(
                 get: { model.settings.resolvedStagingEnabled },
                 set: { model.setStagingEnabled($0) }))
+            Toggle(L("显示待办"), isOn: Binding(
+                get: { model.settings.resolvedTodoShortcutEnabled },
+                set: { model.setTodoShortcutVisible($0) }))
             Toggle(L("启用 AirDrop"), isOn: Binding(
                 get: { model.settings.resolvedAirDropEnabled },
                 set: { model.settings.airDropEnabled = $0 }))
@@ -943,7 +993,7 @@ struct HubView: View {
         // Scrolling fixed shortcuts shares the same visible-viewport contract
         // as ordinary tabs. Offscreen AirDrop/staging icons cannot receive a
         // file through the notch or through the always-visible add action.
-        for (region, item) in [(HubFileDropRegion.airDrop, HubShortcutItem.airDrop), (.staging, .staging)] {
+        for (region, item) in [(HubFileDropRegion.airDrop, HubShortcutItem.airDrop), (.staging, .staging), (.todoShortcut, .todo)] {
             if let viewport = regions[.tabViewport(item.dragID)], let frame = regions[region] {
                 regions[region] = frame.intersection(viewport)
             }
@@ -972,18 +1022,25 @@ struct HubView: View {
         }
         return HubNativeFileDropBridge(enabled: presentation.previewVisible,
             contains: { point in
-                return insertion(at: point) != nil || HubFileDropRegion.at(point, in: regions) != nil
+                return insertion(at: point) != nil || HubFileDropRegion.at(point, in: regions) != nil ||
+                    (model.isTodoWorkspace && regions[.todoViewport]?.contains(point) == true)
             },
             operation: { point, urls, payload, copy in
                 let slot = insertion(at: point).flatMap { model.isKnownNonFolderDrop(urls, knownFolderURLs: payload?.folderURLs) ? nil : $0 }
                 let region = slot == nil ? HubFileDropRegion.at(point, in: regions) : nil
-                guard slot != nil || region != nil else { clearFileDrop(); return [] }
+                let inTodoViewport = model.isTodoWorkspace && regions[.todoViewport]?.contains(point) == true
+                guard slot != nil || region != nil || inTodoViewport else { clearFileDrop(); return [] }
                 presentation.setFileDragActive(true)
                 let plan: HubFileDropPlan?
                 if let slot { plan = creationPlan(slot, urls: urls, payload: payload) }
                 else { plan = region.flatMap {
                     fileDropPlan(region: $0, point: point, frames: frames, content: regions[.content] ?? .zero, order: order, payload: payload, copy: copy, urls: urls)
                 } }
+                if inTodoViewport && canReceiveTodoDrop(urls) {
+                    if case .todoTask(let id)? = region, plan?.action == .todoAttach { setTodoDropTarget(.task(id)) }
+                    else if region == .todoCreate && plan != nil { setTodoDropTarget(.create) }
+                    else { setTodoDropTarget(.browsing) }
+                } else { setTodoDropTarget(.idle) }
                 if case .workspace(let id)? = region {
                     workspaceSpringLoader.enter(id, delay: model.settings.switchDelay,
                         canActivate: { presentation.previewVisible && model.workspaces.contains(where: { $0.id == id }) },
@@ -993,6 +1050,11 @@ struct HubView: View {
                     workspaceSpringLoader.enter(id, delay: model.settings.switchDelay,
                         canActivate: { model.settings.resolvedStagingEnabled },
                         activate: { if !model.isStagingWorkspace { model.openStagingWorkspace() } })
+                } else if region == .todoShortcut {
+                    let id = HubShortcutItem.todo.dragID
+                    workspaceSpringLoader.enter(id, delay: model.settings.switchDelay,
+                        canActivate: { presentation.previewVisible && model.settings.resolvedTodoShortcutEnabled },
+                        activate: { model.selectWorkspace(id) })
                 } else { workspaceSpringLoader.cancel() }
                 if region == .airDrop { workspaceHover.cancel(); showsAirDropHint = false }
                 if stagingDropTargeted != (region == .staging) { stagingDropTargeted = region == .staging }
@@ -1017,6 +1079,23 @@ struct HubView: View {
                 if let slot = insertion(at: point), !model.isKnownNonFolderDrop(urls, knownFolderURLs: payload?.folderURLs) { return model.addFolderWorkspaces(urls, before: slot.before) }
                 guard let region = HubFileDropRegion.at(point, in: regions),
                       let plan = fileDropPlan(region: region, point: point, frames: frames, content: regions[.content] ?? .zero, order: order, payload: payload, copy: copy, urls: urls) else { return false }
+                if plan.action == .todoCreate || plan.action == .todoAttach {
+                    guard let todos else { return false }
+                    let target: UUID?
+                    if case .todoTask(let id) = region { target = id } else { target = nil }
+                    let tag = todos.tagFilter
+                    let deadline = todos.period.defaultDeadline(now: Date())
+                    let accepted = todos.attach(urls, to: target, tag: tag, deadline: deadline) { id in
+                        guard model.settings.resolvedTodoShortcutEnabled else { return }
+                        // Do not switch back over an intentional navigation
+                        // while bookmark creation was running.
+                        if model.isTodoWorkspace {
+                            todos.revealRequest = .init(id: id, editTitle: target == nil, scrollToTask: target == nil)
+                        }
+                    }
+                    if accepted && region == .todoShortcut { model.selectWorkspace(HubShortcutItem.todo.dragID) }
+                    return finishExternalColorDrop(accepted, payload: payload)
+                }
                 if plan.action == .groupedReorderBlocked { return false }
                 if plan.action == .airDrop { return queueAirDropFiles(urls) }
                 if case .colorLabel(let value) = region {
@@ -1081,9 +1160,19 @@ struct HubView: View {
         onFileDropFeedbackChanged?(feedback)
     }
 
+    private func setTodoDropTarget(_ target: HubTodoDropTarget) {
+        if target != todoDropTarget { todoDropTarget = target }
+    }
+
     private func clearFileDrop() {
+        setTodoDropTarget(.idle)
         fileDropTarget = nil; updateFileDropFeedback(nil); nativeColorDropHint = nil; dropTargeted = false; stagingDropTargeted = false; airDropTargeted = false
         workspaceSpringLoader.cancel()
+    }
+
+    private func canReceiveTodoDrop(_ urls: [URL]) -> Bool {
+        guard let todos else { return false }
+        return !todos.loadFailed && !todos.attaching && !urls.isEmpty && urls.count <= HubTodoStore.attachmentLimit
     }
 
     private var canReceiveAirDrop: Bool {
@@ -1121,6 +1210,13 @@ struct HubView: View {
     private func fileDropPlan(region: HubFileDropRegion, point: CGPoint, frames: [URL: CGRect], content: CGRect, order: [URL],
                               payload: HubFileDragPayload?, copy: Bool, urls: [URL]) -> HubFileDropPlan? {
         switch region {
+        case .todoTask(let id):
+            guard model.isTodoWorkspace, canReceiveTodoDrop(urls), let task = todos?.task(id) else { return nil }
+            return HubFileDropPlan(workspaceID: nil, directory: nil, item: nil, title: task.title, action: .todoAttach)
+        case .todoShortcut, .todoCreate:
+            guard model.settings.resolvedTodoShortcutEnabled, canReceiveTodoDrop(urls),
+                  region == .todoShortcut || model.isTodoWorkspace else { return nil }
+            return HubFileDropPlan(workspaceID: nil, directory: nil, item: nil, title: L("待办"), action: .todoCreate)
         case .colorLabel(let value):
             guard canReceiveColorLabelDrop, let label = HubFinderLabel(rawValue: value),
                   !urls.isEmpty, urls.count <= HubModel.maximumReferences else { return nil }
@@ -1189,7 +1285,7 @@ struct HubView: View {
                 item: nil,
                 title: model.currentURL?.lastPathComponent ?? model.selectedWorkspace.map { model.displayName(for: $0) } ?? L("当前工作区"),
                 action: reorder ? .reorder : reference ? .reference : copy ? .copy : .move, slot: slot)
-        case .item, .tabViewport, .header, .headerControls, .headerMusic: return nil
+        case .item, .tabViewport, .header, .headerControls, .headerMusic, .todoViewport: return nil
         }
     }
 
@@ -1600,9 +1696,17 @@ struct HubView: View {
                 .disabled(model.selectedWorkspace == nil)
             footerItemCount
             iconButton("arrow.clockwise", L("刷新")) { model.refresh() }
-            Button { model.pinned.toggle() } label: { Image(systemName: model.pinned ? "pin.fill" : "pin").foregroundStyle(model.pinned ? Color.accentColor : Color.secondary).frame(width: 24, height: 23) }.buttonStyle(.plain).help(model.pinned ? L("取消固定") : L("固定窗口"))
-            iconButton("gearshape", L("设置")) { onSettings() }
+            windowControls
         }.padding(.horizontal, 13).padding(.vertical, 7)
+    }
+
+    @ViewBuilder private var windowControls: some View {
+        Button { model.pinned.toggle() } label: {
+            Image(systemName: model.pinned ? "pin.fill" : "pin")
+                .foregroundStyle(model.pinned ? Color.accentColor : Color.secondary)
+                .frame(width: 24, height: 23)
+        }.buttonStyle(.plain).help(model.pinned ? L("取消固定") : L("固定窗口"))
+        iconButton("gearshape", L("设置")) { onSettings() }
     }
 
     /// Reserve the largest count for this loaded panel, rather than its filtered
@@ -1957,7 +2061,8 @@ struct HubView: View {
             if event.keyCode == 53 { HubMarqueeSelectionState.cancel() }
             return true
         }
-        guard !HubFileDragState.isDragging, !HubWorkspaceDragState.isDragging, !musicControlsFocused else { return false }
+        guard !HubFileDragState.isDragging, !HubWorkspaceDragState.isDragging, !musicControlsFocused,
+              !model.isTodoWorkspace else { return false }
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         let command = flags.contains(.command)
         if command && event.charactersIgnoringModifiers == "a" { model.selectedIDs = Set(model.visibleEntries.map(\.url)); return true }

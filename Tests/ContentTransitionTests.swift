@@ -59,6 +59,7 @@ import Combine
         }
         precondition(released == nil, "Pending presentation must not retain a closed browser")
         try await hostedLifecycle()
+        try await hostedAppearanceReveal()
         print("PASS: one bounded content reveal, rapid-switch continuity, no frame publications, immediate cancellation, speed bounds and lifetime")
     }
 
@@ -106,6 +107,59 @@ import Combine
         filters.send(100) // Equal numeric counters in separate channels are distinct changes.
         precondition(reveal.opacity == 0.74, "A bottom filter change must reveal its files even when its counter matches a tab revision")
         reveal.settle()
+    }
+
+    @MainActor private static func hostedAppearanceReveal() async throws {
+        let state = AppearanceState()
+        let reveal = HubContentReveal()
+        var observed: [Double] = []
+        let observation = reveal.$opacity.sink { observed.append($0) }
+        let window = NSWindow(contentRect: CGRect(x: -2000, y: -2000, width: 300, height: 160),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let host = NSHostingView(rootView: AppearanceFixture(state: state, reveal: reveal))
+        window.contentView = host
+        window.orderFront(nil)
+        defer { observation.cancel(); window.contentView = nil; window.close() }
+        func settle() async throws {
+            host.layoutSubtreeIfNeeded()
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+
+        try await settle()
+        precondition(observed == [1])
+        state.showsTodo = true
+        for _ in 0..<25 where observed.count < 3 { try await settle() }
+        precondition(observed == [1, 0.74, 1], "Entering the To-Do branch must seed and advance exactly one reveal")
+        // Drag navigation can replace the workspace immediately without dimming it.
+        state.showsTodo = false
+        try await settle()
+        state.motionEnabled = false
+        state.showsTodo = true
+        try await settle()
+        precondition(observed == [1, 0.74, 1])
+        state.motionEnabled = true
+        try await settle()
+        precondition(observed == [1, 0.74, 1], "Resuming motion must not replay an already visible workspace")
+    }
+}
+
+@MainActor private final class AppearanceState: ObservableObject {
+    @Published var showsTodo = false
+    @Published var motionEnabled = true
+}
+
+private struct AppearanceFixture: View {
+    @ObservedObject var state: AppearanceState
+    let reveal: HubContentReveal
+
+    var body: some View {
+        if state.showsTodo {
+            Text("To-Do").modifier(HubContentRevealModifier(enabled: state.motionEnabled, speed: 1,
+                revealsOnAppear: true, reveal: reveal))
+        } else {
+            Text("Files")
+        }
     }
 }
 

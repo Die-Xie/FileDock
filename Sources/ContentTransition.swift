@@ -138,14 +138,16 @@ struct HubFileContentLift: ViewModifier {
     let filterRevisions: AnyPublisher<UInt64, Never>
     let enabled: Bool
     let speed: Double
+    let revealsOnAppear: Bool
     @StateObject private var reveal: HubContentReveal
 
-    init(revisions: AnyPublisher<UInt64, Never>,
+    init(revisions: AnyPublisher<UInt64, Never> = Empty<UInt64, Never>().eraseToAnyPublisher(),
          filterRevisions: AnyPublisher<UInt64, Never> = Empty<UInt64, Never>().eraseToAnyPublisher(),
-         enabled: Bool, speed: Double,
+         enabled: Bool, speed: Double, revealsOnAppear: Bool = false,
          reveal: HubContentReveal? = nil) {
         self.revisions = revisions; self.filterRevisions = filterRevisions
         self.enabled = enabled; self.speed = speed
+        self.revealsOnAppear = revealsOnAppear
         _reveal = StateObject(wrappedValue: reveal ?? HubContentReveal())
     }
 
@@ -161,6 +163,7 @@ struct HubFileContentLift: ViewModifier {
             .onReceive(filterRevisions) { reveal.observeFilter(revision: $0, enabled: enabled, speed: speed) }
             .onChange(of: reveal.opacity) { if $0 < 1 && enabled { reveal.animateSeededReveal() } }
             .onChange(of: enabled) { if !$0 { reveal.settle() } }
+            .onAppear { if revealsOnAppear { reveal.reveal(enabled: enabled, speed: speed) } }
             .onDisappear { reveal.settle() }
     }
 }

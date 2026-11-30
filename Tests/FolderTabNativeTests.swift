@@ -27,6 +27,10 @@ import SwiftUI
     func enumerateDraggingItems(options: NSDraggingItemEnumerationOptions = [], for view: NSView?, classes: [AnyClass], searchOptions: [NSPasteboard.ReadingOptionKey: Any] = [:], using block: (NSDraggingItem, Int, UnsafeMutablePointer<ObjCBool>) -> Void) {}
 }
 
+@MainActor private final class TodoTestWindow: NSWindow {
+    override var canBecomeKey: Bool { true }
+}
+
 @main struct FolderTabNativeTests {
     @MainActor static func main() async throws {
         _ = NSApplication.shared
@@ -161,8 +165,278 @@ import SwiftUI
                 window.contentView = nil; window.close()
             }
         }
+        try await testTodoDrops(root, incoming: incoming)
         print("PASS: actual HubView tab-gap native routing/guidance, Finder/local URL inputs, center spring cancellation, notch exclusion, copy-only proposals, exact inserted position, unchanged source and stable receiver in floating/embedded layouts")
     }
+    @MainActor private static func testTodoDrops(_ root: URL, incoming: URL) async throws {
+        let model = HubModel(storageURL: root.appendingPathComponent("todo-native.json"), directoryLoader: FolderTabLoader())
+        model.settings.language = "zh-Hans"
+        model.settings.qqMusicEnabled = false
+        model.settings.backgroundTheme = "solid"
+        model.settings.appearance = "dark"
+        model.setTodoShortcutVisible(true)
+        model.selectWorkspace(model.tabWorkspaces[0].id)
+        let savedWorkspaces = model.workspaces
+        let store = HubTodoStore(url: model.todoStorageURL)
+        let date = HubTodoPeriod.today.defaultDeadline(now: Date())
+        let task = store.create(title: "整理项目资料", tag: nil, deadline: date)!
+        let addedTag = store.addTag(task, name: "工作", color: .blue)
+        precondition(addedTag)
+        let review = root.appendingPathComponent("设计评审摘要.md")
+        let checklist = root.appendingPathComponent("交付清单.txt")
+        try Data("synthetic design notes".utf8).write(to: review)
+        try Data("synthetic checklist".utf8).write(to: checklist)
+        let rich = HubTodoDraft(title: "发送设计初稿", note: "和产品团队确认交付范围和评审人",
+                                deadline: HubTodoDeadline(Date(), timed: true), reminderLead: 10,
+                                tagIDs: [store.tags[0].id],
+                                newTags: [HubTodoTag(name: "设计", color: .purple), HubTodoTag(name: "评审", color: .orange)],
+                                files: [review, checklist])
+        let richID = await store.create(rich)
+        precondition(richID != nil)
+        _ = store.edit(task, title: "整理项目资料", note: "\n汇总会议记录和预算，周会前准备完成。")
+        let nextTask = store.create(title: "预约体检", tag: nil, deadline: nil)!
+        let presentation = HubPresentationState()
+        presentation.previewVisible = true
+        presentation.header = .init(embedded: true, exclusionWidth: 186, topInset: 26, split: true)
+        let window = TodoTestWindow(contentRect: CGRect(x: 0, y: 0, width: 683, height: 450), styleMask: .borderless,
+                              backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.appearance = NSAppearance(named: .darkAqua)
+        var feedback: HubFileDropFeedback?
+        let host = NSHostingView(rootView: HubView(model: model, presentation: presentation, music: HubQQMusicController(),
+            onSettings: {}, onClose: {}, todos: store, onFileDropFeedbackChanged: { feedback = $0 }))
+        window.contentView = host
+        settle(host)
+        let native = descendants(host).compactMap { $0 as? HubNativeFileDropBridge.DestinationView }.first!
+        let shortcut = descendants(host).compactMap { $0 as? HubWorkspaceDragBridge.WorkspaceDragView }
+            .first { $0.workspaceID == HubShortcutItem.todo.dragID }!
+        let shortcutRect = native.convert(shortcut.bounds, from: shortcut)
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally(); window.contentView = nil; window.close() }
+        board.writeObjects([incoming as NSURL])
+        let info = FolderTabInfo(board: board, source: nil)
+        info.draggingDestinationWindow = window
+        info.draggingLocation = native.convert(NSPoint(x: shortcutRect.midX, y: shortcutRect.midY), to: nil)
+        precondition(native.draggingEntered(info) == .copy && feedback?.action == .todoCreate,
+                     "Finder folders over the to-do icon must offer task creation without moving")
+        try await Task.sleep(nanoseconds: 420_000_000)
+        settle(host)
+        precondition(model.isTodoWorkspace && store.tasks.count == 3 && model.workspaces == savedWorkspaces,
+                     "Dwell switches to To-Do without creating a task, a folder workspace, or changing source files")
+
+        if let folder = ProcessInfo.processInfo.environment["FILEDOCK_TODO_CAPTURE_DIR"] {
+            let url = URL(fileURLWithPath: folder)
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+            native.draggingExited(info)
+            presentation.setFileDragActive(false)
+            for width in [760, 540] {
+                window.setContentSize(NSSize(width: width, height: 450))
+                settle(host)
+                guard let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { preconditionFailure("Missing native list render") }
+                host.cacheDisplay(in: host.bounds, to: bitmap)
+                try bitmap.representation(using: .png, properties: [:])!.write(to: url.appendingPathComponent("todo-inline-\(width).png"))
+            }
+            window.setContentSize(NSSize(width: 683, height: 450))
+            settle(host)
+        }
+
+        func target(_ action: HubFileDropPlan.Action, title: String? = nil, x: CGFloat? = nil) -> NSPoint? {
+            for y in stride(from: native.bounds.minY, to: native.bounds.maxY, by: 2) {
+                let point = NSPoint(x: x ?? native.bounds.midX, y: y)
+                guard native.contains(point), native.operation?(point, [incoming], nil, false) == .copy,
+                      feedback?.action == action, title == nil || feedback?.title == title else { continue }
+                return point
+            }
+            return nil
+        }
+        let row = target(.todoAttach, title: "整理项目资料")!
+        let initialFrame = feedback!.rect
+        info.draggingLocation = native.convert(row, to: nil)
+        precondition(native.draggingUpdated(info) == .copy && native.prepareForDragOperation(info))
+        precondition(native.performDragOperation(info))
+        for _ in 0..<400 where store.attaching { try await Task.sleep(nanoseconds: 5_000_000) }
+        precondition(store.task(task)?.attachments.first?.path == incoming.path && model.workspaces == savedWorkspaces)
+
+        settle(host)
+        if let folder = ProcessInfo.processInfo.environment["FILEDOCK_TODO_CAPTURE_DIR"] {
+            try await Task.sleep(nanoseconds: 150_000_000)
+            settle(host)
+            try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
+            let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds)!
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+            try bitmap.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: folder).appendingPathComponent("todo-native.png"))
+        }
+
+        precondition(target(.todoAttach, title: "整理项目资料") != nil)
+        let expandedFrame = feedback!.rect
+        precondition(abs(expandedFrame.minY - initialFrame.minY) < 1 && expandedFrame.height > initialFrame.height + 35,
+                     "Attaching a file should reveal details in place without scrolling the existing row")
+        native.draggingExited(info)
+        store.revealRequest = .init(id: nextTask, scrollToTask: false)
+        try await Task.sleep(nanoseconds: 300_000_000)
+        settle(host)
+        precondition(target(.todoAttach, title: "整理项目资料") != nil)
+        let collapsedFrame = feedback!.rect
+        precondition(abs(initialFrame.minY - collapsedFrame.minY) < 1 && abs(initialFrame.height - collapsedFrame.height) < 1,
+                     "When the previous details close, the title should stay at its original top and row height")
+        precondition(target(.todoCreate) == nil, "The removed full-width banner must not receive drops")
+        let creation = target(.todoCreate, x: native.bounds.maxX - 39)!
+        guard let ball = feedback?.rect else { preconditionFailure("Missing floating action geometry") }
+        precondition(ball.width == 42 && ball.height == 42 && creation.x > native.bounds.midX)
+        let corner = NSPoint(x: ball.minX + 1, y: ball.minY + 1)
+        _ = native.operation?(corner, [incoming], nil, false)
+        precondition(feedback?.action != .todoCreate, "The circular action's transparent corners cannot create a task")
+        info.draggingLocation = native.convert(NSPoint(x: ball.midX, y: ball.midY), to: nil)
+        precondition(native.draggingUpdated(info) == .copy && native.prepareForDragOperation(info))
+        precondition(native.performDragOperation(info))
+        for _ in 0..<400 where store.attaching { try await Task.sleep(nanoseconds: 5_000_000) }
+        precondition(store.tasks.count == 4 && store.tasks.first?.attachments.first?.path == incoming.path)
+        precondition(model.workspaces == savedWorkspaces && FileManager.default.fileExists(atPath: incoming.path))
+        native.draggingExited(info)
+        presentation.setFileDragActive(false)
+        settle(host)
+        let keyDown = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0,
+                                        windowNumber: window.windowNumber, context: nil,
+                                        characters: "n", charactersIgnoringModifiers: "n", isARepeat: false, keyCode: 45)!
+        let opensComposer = descendants(host).compactMap { $0 as? HubKeyMonitor.KeyboardView }
+            .contains { $0.handler?(keyDown) == true }
+        precondition(opensComposer, "The shortcut must open the same creation form as the add button")
+        settle(host)
+        if let folder = ProcessInfo.processInfo.environment["FILEDOCK_TODO_CAPTURE_DIR"] {
+            let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds)!
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+            try bitmap.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: folder).appendingPathComponent("todo-composer.png"))
+        }
+        func sendCommand(_ character: String, code: UInt16) -> Bool {
+            let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0,
+                windowNumber: window.windowNumber, context: nil, characters: character,
+                charactersIgnoringModifiers: character, isARepeat: false, keyCode: code)!
+            return descendants(host).compactMap { $0 as? HubKeyMonitor.KeyboardView }.contains { $0.handler?(event) == true }
+        }
+
+        for number in 1...14 {
+            _ = store.create(title: "Task \(number)", tag: nil, deadline: nil)
+        }
+        _ = store.edit(nextTask, title: "预约体检", note: "First line\nSecond line\nThird line\nFourth line")
+        store.revealRequest = .init(id: nextTask)
+        try await Task.sleep(nanoseconds: 350_000_000)
+        settle(host)
+        guard let scroll = descendants(host).compactMap({ $0 as? NSScrollView }).max(by: { $0.bounds.height < $1.bounds.height }),
+              let document = scroll.documentView else { preconditionFailure("Missing native to-do scroll view") }
+        let clip = scroll.contentView
+        let bottom = document.isFlipped ? document.bounds.maxY - clip.bounds.height : document.bounds.minY
+        clip.scroll(to: CGPoint(x: clip.bounds.minX, y: bottom))
+        scroll.reflectScrolledClipView(clip)
+        settle(host)
+        let bottomOpen = scroll.documentVisibleRect.origin.y
+        precondition(sendCommand("a", code: 0))
+        try await Task.sleep(nanoseconds: 350_000_000)
+        settle(host)
+        precondition(abs(bottomOpen - scroll.documentVisibleRect.origin.y) < 2,
+                     "Collapsing an editor near the bottom must not move the viewport")
+
+        let top = document.isFlipped ? document.bounds.minY : document.bounds.maxY - clip.bounds.height
+        clip.scroll(to: CGPoint(x: clip.bounds.minX, y: top))
+        scroll.reflectScrolledClipView(clip)
+        settle(host)
+        let ids = Set(store.tasks.map(\.id))
+        precondition(sendCommand("\r", code: 36))
+        precondition(store.tasks.allSatisfy { $0.completedAt != nil },
+                     "Marking the selection saves every task immediately")
+        settle(host)
+        precondition(target(.todoAttach, title: "发送设计初稿") != nil,
+                     "The checked row must stay visible at its old position before moving to Completed")
+        if let folder = ProcessInfo.processInfo.environment["FILEDOCK_TODO_CAPTURE_DIR"] {
+            let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds)!
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+            try bitmap.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: folder).appendingPathComponent("todo-completed-feedback.png"))
+        }
+        try await Task.sleep(nanoseconds: 970_000_000)
+        settle(host)
+        precondition(target(.todoAttach) == nil, "Completed rows leave the open section after showing the check")
+        if let folder = ProcessInfo.processInfo.environment["FILEDOCK_TODO_CAPTURE_DIR"] {
+            let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds)!
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+            try bitmap.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: folder).appendingPathComponent("todo-completed-section.png"))
+        }
+        native.draggingExited(info)
+        presentation.setFileDragActive(false)
+        settle(host)
+        // Route real clicks through AppKit without moving or using the user's cursor.
+        window.setFrameOrigin(.init(x: -5000, y: -5000))
+        window.makeKeyAndOrderFront(nil)
+        settle(host)
+        func click(_ point: CGPoint) {
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                    context: nil, eventNumber: 1, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0)!
+                window.sendEvent(event)
+            }
+        }
+        let closedHeight = document.bounds.height
+        let disclosure = CGPoint(x: 64, y: host.bounds.height - 123)
+        click(disclosure)
+        try await Task.sleep(nanoseconds: 350_000_000)
+        settle(host)
+        precondition(document.bounds.height > closedHeight + 200, "Expanding Completed reveals its rows")
+        click(disclosure)
+        try await Task.sleep(nanoseconds: 45_000_000)
+        host.layoutSubtreeIfNeeded()
+        precondition(document.bounds.height > closedHeight + 200, "Keep the fading rows laid out during close")
+        try await Task.sleep(nanoseconds: 330_000_000)
+        settle(host)
+        precondition(target(.todoAttach) == nil, "Collapsed archive rows cannot receive a file")
+        if let folder = ProcessInfo.processInfo.environment["FILEDOCK_TODO_CAPTURE_DIR"] {
+            let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds)!
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+            try bitmap.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: folder).appendingPathComponent("todo-footer-undo.png"))
+        }
+        click(CGPoint(x: host.bounds.width * 0.565, y: 19))
+        settle(host)
+        precondition(Set(store.tasks.filter { $0.completedAt == nil }.map(\.id)) == ids)
+        native.draggingExited(info)
+        presentation.setFileDragActive(false)
+        settle(host)
+        let topTask = store.tasks.first { $0.title == "发送设计初稿" }!
+        precondition(sendCommand("a", code: 0))
+        settle(host)
+        precondition(sendCommand("\r", code: 36))
+        precondition(store.setCompletion([topTask.id], completed: false))
+        try await Task.sleep(nanoseconds: 930_000_000)
+        settle(host)
+        precondition(store.task(topTask.id)?.completedAt == nil)
+        precondition(target(.todoAttach, title: topTask.title) != nil,
+                     "Unchecking before the completion animation must cancel relocation")
+        native.draggingExited(info)
+        store.revealRequest = .init(id: task, scrollToTask: false)
+        try await Task.sleep(nanoseconds: 320_000_000)
+        settle(host)
+        precondition(store.task(task)?.completedAt != nil)
+        let archiveBottom = document.isFlipped ? document.bounds.maxY - clip.bounds.height : document.bounds.minY
+        clip.scroll(to: CGPoint(x: clip.bounds.minX, y: archiveBottom))
+        scroll.reflectScrolledClipView(clip)
+        settle(host)
+        if let folder = ProcessInfo.processInfo.environment["FILEDOCK_TODO_CAPTURE_DIR"] {
+            let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds)!
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+            try bitmap.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: folder).appendingPathComponent("todo-archived-before-restore.png"))
+        }
+        let archiveRows = store.tasks.filter { $0.completedAt != nil }
+        let visibleArchived = archiveRows.first { target(.todoAttach, title: $0.title) != nil }
+        guard let restoring = visibleArchived else { preconditionFailure("No archived rows visible, viewport=\(scroll.documentVisibleRect), document=\(document.bounds)") }
+        precondition(target(.todoAttach, title: topTask.title) == nil,
+                     "The fixture starts scrolled into archived tasks with the open section off-screen")
+        native.draggingExited(info)
+        precondition(store.setCompletion([restoring.id], completed: false))
+        try await Task.sleep(nanoseconds: 300_000_000)
+        settle(host)
+        precondition(store.task(restoring.id)?.completedAt == nil && store.task(restoring.id)?.attachments == restoring.attachments)
+        precondition(target(.todoAttach, title: restoring.title) != nil && target(.todoAttach, title: topTask.title) != nil,
+                     "Reopening an archived task must lead to the newly visible open row with its existing data")
+        print("PASS: native to-do drop, scroll preservation, completion, cancel-in-place and restoration into view")
+    }
+
     @MainActor private static func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
     @MainActor private static func settle(_ view: NSView) {
         for _ in 0..<4 { view.layoutSubtreeIfNeeded(); RunLoop.main.run(until: Date().addingTimeInterval(0.03)) }

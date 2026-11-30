@@ -22,6 +22,9 @@ swiftc -swift-version 5 -parse-as-library -module-cache-path .build/module-cache
 .build/folder-workspace-drop-tests
 UV_CACHE_DIR=.build/uv-cache uv run --no-project python scripts/check-localization.py
 swiftc -swift-version 5 -parse-as-library -module-cache-path .build/module-cache \
+    Sources/Localization.swift Sources/LocalizationCatalog.swift Sources/TodoStore.swift Tests/TodoStoreTests.swift -o .build/todo-tests
+.build/todo-tests
+swiftc -swift-version 5 -parse-as-library -module-cache-path .build/module-cache \
     Sources/Localization.swift Sources/LocalizationCatalog.swift Sources/GlobalShortcuts.swift Sources/WindowPresentation.swift Sources/RecentFiles.swift Sources/FileAppearance.swift Sources/WorkspaceShortcutOrder.swift Sources/DropUndo.swift Sources/FileOperationUndo.swift Sources/HubModel.swift Sources/FileType.swift Sources/FolderWorkspacePreparation.swift Sources/FinderFileActions.swift Sources/FolderArtwork.swift Sources/DirectoryLoader.swift Tests/ModelTestSupport.swift Tests/FinderFileActionTests.swift -o .build/finder-file-action-tests \
     -framework AppKit -framework Carbon -framework Combine -framework UniformTypeIdentifiers -framework ImageIO
 .build/finder-file-action-tests
