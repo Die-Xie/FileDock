@@ -510,6 +510,7 @@ enum HubLocalizationCatalog {
         "搜索图标名称，或直接输入 SF Symbol 名称": "Search icons, or enter an SF Symbol name",
         "搜索当前文件夹": "Search Current Folder",
         "搜索最近使用": "Search Recents",
+        "工作区已变化，无法安全撤销或重做。": "The workspaces have changed; undo or redo cannot be applied safely.",
         "撤销": "Undo",
         "重做": "Redo",
         "本次操作已撤销，但无法安全重做。": "The operation was undone, but cannot be redone safely.",

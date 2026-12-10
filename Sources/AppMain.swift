@@ -33,19 +33,24 @@ final class HubPanel: NSPanel {
         guard canHandleFileClipboard else { return }
         clipboardModel?.pasteFiles()
     }
+    private var canHandleHistory: Bool {
+        isKeyWindow && attachedSheet == nil && NSApp.modalWindow == nil &&
+            !HubInlinePreviewFocus.contains(firstResponder) && !(firstResponder is NSTextView) &&
+            !HubFileDragState.isDragging && !HubWorkspaceDragState.isDragging && !HubMarqueeSelectionState.isSelecting
+    }
     @objc func undo(_ sender: Any?) {
-        guard canHandleFileClipboard else { return }
-        _ = clipboardModel?.undoLastFileDrop()
+        guard canHandleHistory else { return }
+        _ = hubDelegate?.performHistory(redo: false)
     }
     @objc func redo(_ sender: Any?) {
-        guard canHandleFileClipboard else { return }
-        _ = clipboardModel?.redoLastFileOperation()
+        guard canHandleHistory else { return }
+        _ = hubDelegate?.performHistory(redo: true)
     }
     override func validateUserInterfaceItem(_ item: NSValidatedUserInterfaceItem) -> Bool {
         if item.action == #selector(copy(_:)) { return canHandleFileClipboard && clipboardModel?.selectedURLs.isEmpty == false }
         if item.action == #selector(paste(_:)) { return canHandleFileClipboard && clipboardModel?.canPasteFiles == true }
-        if item.action == #selector(undo(_:)) { return canHandleFileClipboard && clipboardModel?.canUndoFileDrop == true }
-        if item.action == #selector(redo(_:)) { return canHandleFileClipboard && clipboardModel?.canRedoFileOperation == true }
+        if item.action == #selector(undo(_:)) { return canHandleHistory && hubDelegate?.canUndoGlobal == true }
+        if item.action == #selector(redo(_:)) { return canHandleHistory && hubDelegate?.canRedoGlobal == true }
         return super.validateUserInterfaceItem(item)
     }
     override func acceptsPreviewPanelControl(_ panel: QLPreviewPanel!) -> Bool { true }
@@ -63,6 +68,7 @@ final class HubPanel: NSPanel {
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @preconcurrency QLPreviewPanelDataSource, QLPreviewPanelDelegate {
     private var model: HubModel!
     private var todos: HubTodoStore!
+    private var operationHistory: HubOperationHistory!
     private var todoReminders: HubTodoReminders?
     private var music: HubQQMusicController!
     private let sharing = HubAirDropController()
@@ -131,6 +137,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @pre
         }
         model = HubModel(storageURL: fixture, demo: demo)
         todos = HubTodoStore(url: model.todoStorageURL)
+        operationHistory = HubOperationHistory(model: model, todos: todos)
         model.externalFileWorkInProgress = { [weak self] in HubImportActivity.isBusy || self?.todos.attaching == true }
         sharing.onError = { [weak self] in self?.model.errorMessage = $0 }
         sharing.presentationStateDidChange = { [weak self] in self?.setSharingPresentation($0) }
@@ -552,6 +559,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @pre
         }
     }
 
+    var canUndoGlobal: Bool { operationHistory?.canUndo == true }
+    var canRedoGlobal: Bool { operationHistory?.canRedo == true }
+    @discardableResult func performHistory(redo: Bool) -> Bool {
+        operationHistory?.perform(redo: redo) ?? false
+    }
+
     private func handleKeyboard(_ event: NSEvent) -> Bool {
         if surface.isResizing {
             if event.keyCode == UInt16(kVK_Escape) { surface.cancelResize() }
@@ -569,22 +582,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @pre
             switchWorkspace(character == "[" ? -1 : 1); return true
         }
         if HubInlinePreviewFocus.contains(panel.firstResponder) || panel.firstResponder is NSTextView { return false }
-        if model.isTodoWorkspace {
-            if event.keyCode == UInt16(kVK_Escape) { hidePanel(); return true }
-            if event.window === panel, event.keyCode == UInt16(kVK_ANSI_Z),
-               flags.intersection([.command, .control, .option, .shift]) == .command, todos.undoTitle != nil {
-                todos.undoLastChange()
-                return true
-            }
-            return false
-        }
-        if event.window === panel, event.keyCode == UInt16(kVK_ANSI_Z),
-           flags.intersection([.command, .control, .option, .shift]) == .command {
-            return model.undoLastFileDrop()
-        }
-        if event.window === panel, event.keyCode == UInt16(kVK_ANSI_Z),
-           flags.intersection([.command, .control, .option, .shift]) == [.command, .shift] {
-            return model.redoLastFileOperation()
+        if event.window === panel, event.keyCode == UInt16(kVK_ANSI_Z) {
+            let modifiers = flags.intersection([.command, .control, .option, .shift])
+            if modifiers == .command { return performHistory(redo: false) }
+            if modifiers == [.command, .shift] { return performHistory(redo: true) }
         }
         if event.keyCode == UInt16(kVK_Escape) { hidePanel(); return true }
         return false

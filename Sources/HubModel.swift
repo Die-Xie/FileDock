@@ -522,7 +522,24 @@ private struct HubDropDirectoryOrderUndo {
     let prior: [String]?
     let expected: [String]?
 }
+private struct HubWorkspaceHistoryState: Equatable {
+    var workspaces: [Workspace]
+    var favoriteID: UUID?
+    var stagingID: UUID?
+    var favorite: Bool?
+    var recent: Bool?
+    var staging: Bool?
+    var todo: Bool?
+    var shortcutOrder: [String]?
+}
+private struct HubWorkspaceHistory {
+    var prior: HubWorkspaceHistoryState
+    var expected: HubWorkspaceHistoryState
+    var selected: UUID?
+}
 private struct HubDropUndoGroup {
+    var timestamp = ProcessInfo.processInfo.systemUptime
+    var workspace: HubWorkspaceHistory? = nil
     var records: [HubDropUndo.Record]
     var references: HubDropReferenceUndo?
     var directoryOrder: HubDropDirectoryOrderUndo?
@@ -618,6 +635,56 @@ private enum HubFileModelUndoChange {
     private var fileDropUndoStack: [HubDropUndoGroup] = []
     private var fileOperationRedoStack: [HubDropUndoGroup] = []
     private var dropUndoInProgress = false
+    private var workspaceHistoryDepth = 0
+    var historyDidChange: (() -> Void)?
+    var undoTimestamp: TimeInterval? { fileDropUndoStack.last?.timestamp }
+    var redoTimestamp: TimeInterval? { fileOperationRedoStack.last?.timestamp }
+    func discardRedoHistory() { fileOperationRedoStack.removeAll() }
+    var historyBusy: Bool {
+        fileOperationsInProgress > 0 || stagingTransferInProgress || sharingInProgress || dropUndoInProgress || externalFileWorkInProgress()
+    }
+
+    private func workspaceHistoryState() -> HubWorkspaceHistoryState {
+        .init(workspaces: workspaces, favoriteID: settings.favoriteWorkspaceID, stagingID: settings.stagingWorkspaceID,
+              favorite: settings.favoriteShortcutEnabled, recent: settings.recentShortcutEnabled,
+              staging: settings.stagingEnabled, todo: settings.todoShortcutEnabled, shortcutOrder: settings.shortcutOrder)
+    }
+
+    private func beginWorkspaceHistory() -> (HubWorkspaceHistoryState, UUID?)? {
+        beginPersistenceTransaction()
+        workspaceHistoryDepth += 1
+        return workspaceHistoryDepth == 1 ? (workspaceHistoryState(), selectedWorkspaceID) : nil
+    }
+
+    private func endWorkspaceHistory(_ before: (HubWorkspaceHistoryState, UUID?)?) {
+        defer { workspaceHistoryDepth -= 1; endPersistenceTransaction() }
+        guard let before, before.0 != workspaceHistoryState() else { return }
+        appendFileUndo(.init(workspace: .init(prior: before.0, expected: workspaceHistoryState(), selected: before.1),
+                             records: [], references: nil, directoryOrder: nil))
+    }
+
+    private func restoreWorkspaceHistory(_ value: HubWorkspaceHistory) -> HubWorkspaceHistory? {
+        guard workspaceHistoryState() == value.expected else {
+            errorMessage = L("工作区已变化，无法安全撤销或重做。")
+            return nil
+        }
+        let inverse = HubWorkspaceHistory(prior: value.expected, expected: value.prior, selected: selectedWorkspaceID)
+        beginPersistenceTransaction()
+        defer { endPersistenceTransaction() }
+        workspaces = value.prior.workspaces
+        settings.favoriteWorkspaceID = value.prior.favoriteID
+        settings.stagingWorkspaceID = value.prior.stagingID
+        settings.favoriteShortcutEnabled = value.prior.favorite
+        settings.recentShortcutEnabled = value.prior.recent
+        settings.stagingEnabled = value.prior.staging
+        settings.todoShortcutEnabled = value.prior.todo
+        settings.shortcutOrder = value.prior.shortcutOrder
+        if let id = value.selected, availableWorkspaces.contains(where: { $0.id == id }) ||
+            (id == HubShortcutItem.todo.dragID && settings.resolvedTodoShortcutEnabled) { selectWorkspace(id) }
+        else { selectFallbackWorkspace() }
+        return inverse
+    }
+
     var canUndoFileDrop: Bool {
         !fileDropUndoStack.isEmpty && fileOperationsInProgress == 0 && !stagingTransferInProgress &&
             !sharingInProgress && !dropUndoInProgress && !externalFileWorkInProgress()
@@ -823,6 +890,8 @@ private enum HubFileModelUndoChange {
     }
 
     func reorderShortcut(sourceID: UUID, targetID: UUID, after: Bool) {
+        let historyBefore = beginWorkspaceHistory()
+        defer { endWorkspaceHistory(historyBefore) }
         var visible = visibleShortcutItems
         guard sourceID != targetID,
               let source = visible.firstIndex(where: { $0.dragID == sourceID }),
@@ -1048,6 +1117,8 @@ private enum HubFileModelUndoChange {
     }
 
     func setTodoShortcutVisible(_ visible: Bool) {
+        let historyBefore = beginWorkspaceHistory()
+        defer { endWorkspaceHistory(historyBefore) }
         guard visible != settings.resolvedTodoShortcutEnabled else { return }
         beginPersistenceTransaction()
         defer { endPersistenceTransaction() }
@@ -1071,6 +1142,8 @@ private enum HubFileModelUndoChange {
 
     @discardableResult
     func addWorkspace(name: String, symbol: String = "folder", mode: WorkspaceMode, urls: [URL]) -> Workspace? {
+        let historyBefore = beginWorkspaceHistory()
+        defer { endWorkspaceHistory(historyBefore) }
         if mode == .recents, recentWorkspace != nil { return addRecentWorkspace() }
         guard canAddWorkspace() else { return nil }
         let selected = mode == .recents ? [] : urls.filter(\.isFileURL).map(\.standardizedFileURL)
@@ -1175,6 +1248,8 @@ private enum HubFileModelUndoChange {
                     sortKey: self.sortKey, ascending: self.ascending, viewMode: self.viewMode, bookmarks: persistentBookmarks,
                     referenceManualOrder: self.referenceManualOrder))
                 guard data.count <= Self.maximumConfigurationBytes else { throw HubFileError.configurationTooLarge }
+                let historyBefore = self.beginWorkspaceHistory()
+                defer { self.endWorkspaceHistory(historyBefore) }
                 self.beginPersistenceTransaction()
                 defer { self.endPersistenceTransaction() }
                 self.bookmarkData = bookmarks
@@ -1195,6 +1270,8 @@ private enum HubFileModelUndoChange {
 
     @discardableResult
     func addRecentWorkspace() -> Workspace? {
+        let historyBefore = beginWorkspaceHistory()
+        defer { endWorkspaceHistory(historyBefore) }
         if let existing = recentWorkspace {
             beginPersistenceTransaction()
             defer { endPersistenceTransaction() }
@@ -1208,6 +1285,8 @@ private enum HubFileModelUndoChange {
     /// The recent collection is a toggleable feature, never a regular tab.
     /// Turning it off preserves its identity and settings for the next enable.
     func setRecentShortcutVisible(_ visible: Bool) {
+        let historyBefore = beginWorkspaceHistory()
+        defer { endWorkspaceHistory(historyBefore) }
         guard settings.resolvedRecentShortcutEnabled != visible || (visible && recentWorkspace == nil) else { return }
         beginPersistenceTransaction()
         defer { endPersistenceTransaction() }
@@ -1220,6 +1299,8 @@ private enum HubFileModelUndoChange {
     }
 
     func setFavoriteShortcutVisible(_ visible: Bool) {
+        let historyBefore = beginWorkspaceHistory()
+        defer { endWorkspaceHistory(historyBefore) }
         guard settings.resolvedFavoriteShortcutEnabled != visible || (visible && favoriteWorkspace == nil) else { return }
         beginPersistenceTransaction()
         defer { endPersistenceTransaction() }
@@ -1237,6 +1318,8 @@ private enum HubFileModelUndoChange {
     }
 
     func setWorkspaceIconOnly(id: UUID, enabled: Bool) {
+        let historyBefore = beginWorkspaceHistory()
+        defer { endWorkspaceHistory(historyBefore) }
         guard let index = workspaces.firstIndex(where: { $0.id == id }) else { return }
         workspaces[index].iconOnly = enabled
     }
@@ -1262,6 +1345,8 @@ private enum HubFileModelUndoChange {
     }
 
     func setStagingEnabled(_ enabled: Bool) {
+        let historyBefore = beginWorkspaceHistory()
+        defer { endWorkspaceHistory(historyBefore) }
         beginPersistenceTransaction()
         defer { endPersistenceTransaction() }
         let wasSelected = isStagingWorkspace
@@ -1456,6 +1541,8 @@ private enum HubFileModelUndoChange {
     }
 
     func updateWorkspace(_ workspace: Workspace) {
+        let historyBefore = beginWorkspaceHistory()
+        defer { endWorkspaceHistory(historyBefore) }
         beginPersistenceTransaction()
         defer { endPersistenceTransaction() }
         guard let index = workspaces.firstIndex(where: { $0.id == workspace.id }) else { return }
@@ -1485,6 +1572,8 @@ private enum HubFileModelUndoChange {
     }
 
     func removeWorkspace(_ id: UUID) {
+        let historyBefore = beginWorkspaceHistory()
+        defer { endWorkspaceHistory(historyBefore) }
         beginPersistenceTransaction()
         defer { endPersistenceTransaction() }
         if id == stagingWorkspace?.id { setStagingEnabled(false); return }
@@ -1496,6 +1585,8 @@ private enum HubFileModelUndoChange {
     }
 
     func moveWorkspace(from source: IndexSet, to destination: Int) {
+        let historyBefore = beginWorkspaceHistory()
+        defer { endWorkspaceHistory(historyBefore) }
         beginPersistenceTransaction()
         defer { endPersistenceTransaction() }
         let selected = source.sorted().compactMap { workspaces.indices.contains($0) ? workspaces[$0] : nil }
@@ -1509,6 +1600,8 @@ private enum HubFileModelUndoChange {
     }
 
     func reorderWorkspace(_ sourceID: UUID, relativeTo targetID: UUID, after: Bool) {
+        let historyBefore = beginWorkspaceHistory()
+        defer { endWorkspaceHistory(historyBefore) }
         guard sourceID != targetID,
               let source = workspaces.firstIndex(where: { $0.id == sourceID }),
               workspaces.contains(where: { $0.id == targetID }) else { return }
@@ -2114,6 +2207,7 @@ private enum HubFileModelUndoChange {
 
     private func appendFileUndo(_ group: HubDropUndoGroup) {
         fileOperationRedoStack.removeAll()
+        historyDidChange?()
         fileDropUndoStack.append(group)
         trimFileHistory(&fileDropUndoStack)
     }
@@ -2121,6 +2215,11 @@ private enum HubFileModelUndoChange {
     private func trimFileHistory(_ history: inout [HubDropUndoGroup]) {
         func bytes(_ group: HubDropUndoGroup) -> Int {
             var total = (group.fileRecords + group.completedInverse).reduce(0) { $0 + $1.estimatedBytes }
+            if let workspace = group.workspace {
+                total += (workspace.prior.workspaces + workspace.expected.workspaces).reduce(0) { total, item in
+                    total + item.name.utf8.count + (item.rootPath?.utf8.count ?? 0) + item.referencePaths.reduce(0) { $0 + $1.utf8.count + 32 } + 256
+                }
+            }
             total += group.records.reduce(0) { $0 + $1.estimatedBytes }
             if let references = group.references { total += (references.prior + references.expected).reduce(0) { $0 + $1.utf8.count + 32 } }
             if let order = group.directoryOrder { total += ((order.prior ?? []) + (order.expected ?? [])).reduce(0) { $0 + $1.utf8.count + 32 } }
@@ -2204,6 +2303,19 @@ private enum HubFileModelUndoChange {
             errorMessage = L("已有文件操作正在进行，请稍后重试。"); return true
         }
         guard let group = redo ? fileOperationRedoStack.last : fileDropUndoStack.last else { return false }
+        if let workspace = group.workspace {
+            guard let inverse = restoreWorkspaceHistory(workspace) else { return true }
+            if redo {
+                fileOperationRedoStack.removeLast()
+                fileDropUndoStack.append(.init(workspace: inverse, records: [], references: nil, directoryOrder: nil))
+                trimFileHistory(&fileDropUndoStack)
+            } else {
+                fileDropUndoStack.removeLast()
+                fileOperationRedoStack.append(.init(workspace: inverse, records: [], references: nil, directoryOrder: nil))
+                trimFileHistory(&fileOperationRedoStack)
+            }
+            return true
+        }
         guard canRestoreFileModelChanges(group.modelChanges) else {
             errorMessage = L("排序已变化，未恢复本次拖放前的顺序。"); return true
         }
@@ -2256,7 +2368,7 @@ private enum HubFileModelUndoChange {
     /// Consume Cmd-Z while a transfer is busy; never race a pending drop or
     /// let the event fall through to an unrelated window action.
     @discardableResult func undoLastFileDrop() -> Bool {
-        if let group = fileDropUndoStack.last, !group.fileRecords.isEmpty || !group.modelChanges.isEmpty {
+        if let group = fileDropUndoStack.last, group.workspace != nil || !group.fileRecords.isEmpty || !group.modelChanges.isEmpty {
             return applyFileHistory(redo: false)
         }
         if fileOperationsInProgress > 0 || stagingTransferInProgress || sharingInProgress || dropUndoInProgress || externalFileWorkInProgress() {
@@ -2915,6 +3027,13 @@ private enum HubFileModelUndoChange {
         var neededAncestors = persistentAncestors
         let undoGroups = fileDropUndoStack + fileOperationRedoStack
         for group in undoGroups {
+            if let snapshot = group.workspace {
+                for workspace in snapshot.prior.workspaces + snapshot.expected.workspaces {
+                    for path in workspace.referencePaths + [workspace.rootPath, workspace.customIconPath].compactMap({ $0 }) {
+                        include(path, in: &neededAncestors)
+                    }
+                }
+            }
             for record in group.fileRecords + group.completedInverse {
                 for url in record.scopeURLs { include(url.path, in: &neededAncestors) }
             }

@@ -192,7 +192,29 @@ final class HubTodoStore: ObservableObject {
     var tasks: [HubTodo] { document.tasks }
     var tags: [HubTodoTag] { document.tags }
     private let url: URL
-    private var undo: ((inout Document) -> Void)?
+    private struct HistoryEntry {
+        var document: Document
+        var timestamp = ProcessInfo.processInfo.systemUptime
+        var bytes: Int
+    }
+    private var undoHistory: [HistoryEntry] = []
+    private var redoHistory: [HistoryEntry] = []
+    private var restoringHistory = false
+    var historyDidChange: (() -> Void)?
+    var globalUndo: (() -> Void)?
+    var undoTimestamp: TimeInterval? { undoHistory.last?.timestamp }
+    var redoTimestamp: TimeInterval? { redoHistory.last?.timestamp }
+    var canUndo: Bool { !loadFailed && !attaching && !undoHistory.isEmpty }
+    var canRedo: Bool { !loadFailed && !attaching && !redoHistory.isEmpty }
+    func discardRedoHistory() { redoHistory.removeAll(); clearUndo() }
+    func undoFromInterface() { if let globalUndo { globalUndo() } else { undoLastChange() } }
+
+    private func trimHistory(_ entries: inout [HistoryEntry]) {
+        var bytes = entries.reduce(0) { $0 + $1.bytes }
+        while entries.count > 20 || bytes > 64 * 1024 * 1024 {
+            bytes -= entries.removeFirst().bytes
+        }
+    }
     private var undoTask: Task<Void, Never>?
 
     init(url: URL) {
@@ -220,7 +242,7 @@ final class HubTodoStore: ObservableObject {
                     task.attachments.allSatisfy { $0.path.hasPrefix("/") }
             }) else { throw CocoaError(.fileReadCorruptFile) }
             let wasFailed = loadFailed
-            if loaded != document { clearUndo(); document = loaded }
+            if loaded != document { clearUndo(); undoHistory.removeAll(); redoHistory.removeAll(); document = loaded }
             loadFailed = false
             if wasFailed { message = nil }
             remindersChanged?()
@@ -359,12 +381,7 @@ final class HubTodoStore: ObservableObject {
         let title = completed
             ? (changed.count == 1 ? L("已完成待办") : L("已完成 \(changed.count) 项待办"))
             : (changed.count == 1 ? L("已恢复待办") : L("已恢复 \(changed.count) 项待办"))
-        offerUndo(title) { document in
-            let old = Dictionary(uniqueKeysWithValues: previous.map { ($0.id, $0) })
-            for index in document.tasks.indices {
-                if let task = old[document.tasks[index].id] { document.tasks[index].completedAt = task.completedAt }
-            }
-        }
+        offerUndo(title)
         if !completed { reopenedTasks.send(changed) }
         return true
     }
@@ -375,9 +392,7 @@ final class HubTodoStore: ObservableObject {
     func delete(_ ids: Set<UUID>) -> Bool {
         let removed = tasks.enumerated().filter { ids.contains($0.element.id) }
         guard !removed.isEmpty, commit({ $0.tasks.removeAll { ids.contains($0.id) } }) else { return false }
-        offerUndo(removed.count == 1 ? L("已删除待办") : L("已删除 \(removed.count) 项待办")) { document in
-            for (index, task) in removed { document.tasks.insert(task, at: min(index, document.tasks.count)) }
-        }
+        offerUndo(removed.count == 1 ? L("已删除待办") : L("已删除 \(removed.count) 项待办"))
         return true
     }
 
@@ -386,9 +401,7 @@ final class HubTodoStore: ObservableObject {
         guard tags.contains(where: { $0.id == tag }) else { return false }
         let changed = Set(tasks.filter { ids.contains($0.id) && $0.tags.contains(tag) != assigned }.map(\.id))
         guard !changed.isEmpty, commit({ Self.assign(tag, to: changed, in: &$0, assigned: assigned) }) else { return false }
-        offerUndo(assigned ? L("已添加标签") : L("已移除标签")) {
-            Self.assign(tag, to: changed, in: &$0, assigned: !assigned)
-        }
+        offerUndo(assigned ? L("已添加标签") : L("已移除标签"))
         return true
     }
 
@@ -399,18 +412,27 @@ final class HubTodoStore: ObservableObject {
         }
     }
 
-    func undoLastChange() {
-        guard let undo else { return }
+    @discardableResult func undoLastChange() -> Bool { restoreHistory(redo: false) }
+    @discardableResult func redoLastChange() -> Bool { restoreHistory(redo: true) }
+
+    private func restoreHistory(redo: Bool) -> Bool {
+        guard !attaching, !loadFailed, let entry = redo ? redoHistory.last : undoHistory.last else { return false }
+        let current = document
         let completed = Set(tasks.filter { $0.completedAt != nil }.map(\.id))
-        guard commit(undo) else { return }
+        restoringHistory = true
+        defer { restoringHistory = false }
+        guard commit({ $0 = entry.document }) else { return false }
+        let inverse = HistoryEntry(document: current, bytes: (try? JSONEncoder().encode(current).count) ?? Self.maximumBytes)
+        if redo { redoHistory.removeLast(); undoHistory.append(inverse); trimHistory(&undoHistory) }
+        else { undoHistory.removeLast(); redoHistory.append(inverse); trimHistory(&redoHistory) }
         clearUndo()
         let restored = Set(tasks.filter { $0.completedAt == nil && completed.contains($0.id) }.map(\.id))
         if !restored.isEmpty { reopenedTasks.send(restored) }
+        return true
     }
 
-    private func offerUndo(_ title: String, _ action: @escaping (inout Document) -> Void) {
+    private func offerUndo(_ title: String) {
         clearUndo()
-        undo = action
         undoTitle = title
         undoTask = Task { [weak self] in
             do { try await Task.sleep(nanoseconds: 8_000_000_000) } catch { return }
@@ -421,7 +443,6 @@ final class HubTodoStore: ObservableObject {
     private func clearUndo() {
         undoTask?.cancel()
         undoTask = nil
-        undo = nil
         undoTitle = nil
     }
 
@@ -517,6 +538,14 @@ final class HubTodoStore: ObservableObject {
             // Compare configurations even if a reminder has just become due.
             // The scheduler then uses the real clock to discard old requests.
             let before = Self.reminderPlan(document.tasks, now: .distantPast)
+            if !restoringHistory {
+                undoHistory.append(HistoryEntry(document: document,
+                    bytes: (try? JSONEncoder().encode(document).count) ?? Self.maximumBytes))
+                trimHistory(&undoHistory)
+                redoHistory.removeAll()
+                historyDidChange?()
+                clearUndo()
+            }
             document = updated
             if message != nil { message = nil }
             if Self.reminderPlan(updated.tasks, now: .distantPast) != before { remindersChanged?() }

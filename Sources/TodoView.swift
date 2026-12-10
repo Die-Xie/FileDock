@@ -1200,7 +1200,7 @@ struct HubTodoView<MusicBar: View, Controls: View>: View {
                 Text(title).font(.caption).lineLimit(1)
                     .foregroundStyle(.secondary)
                     .layoutPriority(-1)
-                Button { store.undoLastChange() } label: {
+                Button { store.undoFromInterface() } label: {
                     Label(L("撤销"), systemImage: "arrow.uturn.backward")
                         .font(.caption.weight(.medium))
                         .padding(.horizontal, 6).padding(.vertical, 3)

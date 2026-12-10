@@ -71,6 +71,10 @@ import Foundation
         precondition(reopened.task(task)!.attachments.isEmpty)
         precondition(HubTodoStore(url: state).task(task)!.attachments.isEmpty)
         precondition(fm.fileExists(atPath: movedFile.path) && fm.fileExists(atPath: secondFile.path))
+        precondition(reopened.undoLastChange())
+        precondition(reopened.task(task)!.attachments == batchAttachments)
+        precondition(reopened.redoLastChange())
+        precondition(reopened.task(task)!.attachments.isEmpty)
 
         let missing = root.appendingPathComponent("missing.txt")
         let missingBatch = reopened.attach([movedFile, missing], to: task)
@@ -139,6 +143,16 @@ import Foundation
         precondition(batch.isDisjoint(with: reopened.tasks.map(\.id)) && fm.fileExists(atPath: movedFile.path))
         reopened.undoLastChange()
         precondition(reopened.document == beforeDelete, "Undo restores the whole batch in its original order")
+
+        let timedTask = reopened.create(title: "Keep history after feedback", tag: nil, deadline: nil)!
+        reopened.toggleCompletion(timedTask)
+        try await Task.sleep(nanoseconds: 8_200_000_000)
+        precondition(reopened.undoTitle == nil && reopened.canUndo, "Expiring a feedback message must not discard undo history")
+        precondition(reopened.undoLastChange() && reopened.task(timedTask)?.completedAt == nil)
+        precondition(reopened.redoLastChange() && reopened.task(timedTask)?.completedAt != nil)
+        precondition(reopened.undoLastChange())
+        _ = reopened.edit(timedTask, title: "New branch", note: "Keep new edit")
+        precondition(!reopened.canRedo, "A new edit discards the previous redo branch")
 
         let corrupted = Data("incomplete document".utf8)
         try corrupted.write(to: state, options: .atomic)
