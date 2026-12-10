@@ -20,6 +20,9 @@ struct MarqueeSelectionTests {
             view.configure(context: current, frames: frames, selection: selection) { selection = $0; changes += 1 }
         }
         configure()
+        view.excludedFrames = [CGRect(x: 140, y: 0, width: 60, height: 20)]
+        precondition(!view.acceptsBlankPoint(CGPoint(x: 150, y: 10)), "Add-file controls must remain clickable within the enlarged selection region")
+        precondition(view.acceptsBlankPoint(CGPoint(x: 125, y: 10)), "Header whitespace must accept marquee starts")
         precondition(!view.mouseDownCanMoveWindow && view.isFlipped)
         precondition(view.acceptsBlankPoint(CGPoint(x: 5, y: 5)))
         precondition(!view.acceptsBlankPoint(CGPoint(x: 25, y: 25)), "File cells must retain their native drag responder")
@@ -90,7 +93,33 @@ struct MarqueeSelectionTests {
         let blankPoint = overlay.convert(CGPoint(x: 10, y: 10), to: root)
         precondition(overlay.hitTest(blankPoint) === overlay, "Native blank hit-testing must find the marquee responder")
         precondition(!window.isVisible, "Native hit-routing tests must not display a window")
+        let eventWindow = NSWindow(contentRect: CGRect(x: -3000, y: -3000, width: 200, height: 120),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        eventWindow.isReleasedWhenClosed = false
+        parent.frame.size = CGSize(width: 200, height: 120)
+        parent.addSubview(view)
+        eventWindow.contentView = parent
+        eventWindow.orderFront(nil)
+        configure()
+        view.captureBlankEvents(true)
+        func dispatch(_ type: NSEvent.EventType, _ point: CGPoint) {
+            let event = NSEvent.mouseEvent(with: type, location: view.convert(point, to: nil),
+                modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: eventWindow.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
+            NSApp.postEvent(event, atStart: true)
+            if let queued = NSApp.nextEvent(matching: .any, until: Date().addingTimeInterval(0.1),
+                                            inMode: .default, dequeue: true) { NSApp.sendEvent(queued) }
+        }
+        dispatch(.leftMouseDown, CGPoint(x: 5, y: 5))
+        dispatch(.leftMouseDragged, CGPoint(x: 110, y: 60))
+        precondition(selection == [first, second], "Real local mouse events must select attachments even when a hosting container owns hit testing")
+        precondition(view.selectionRectangle != nil)
+        dispatch(.leftMouseUp, CGPoint(x: 110, y: 60))
+        precondition(view.selectionRectangle == nil)
+        view.captureBlankEvents(false)
+        eventWindow.contentView = nil
+        eventWindow.close()
         print("PASS: blank-only marquee, forward/reverse intersections, additive/toggle selection, escape restoration, bounded viewport, no duplicate publications and location isolation")
-        print("LIMIT: Native blank-drag routing and file-drag coexistence require pointer verification; tests do not generate user input")
+        print("PASS: queued native mouse down, drag and up route through the attachment capture monitor")
     }
 }

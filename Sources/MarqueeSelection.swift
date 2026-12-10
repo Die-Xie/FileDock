@@ -57,16 +57,44 @@ struct HubMarqueeSelectionBridge: NSViewRepresentable {
     var frames: [URL: CGRect]
     var selection: Set<URL>
     var setSelection: (Set<URL>) -> Void
+    var capturesBlankEvents = false
+    var excludedFrames: [CGRect] = []
 
     func makeNSView(context: Context) -> SelectionView { SelectionView() }
     func updateNSView(_ view: SelectionView, context: Context) {
         view.configure(context: self.context, frames: frames, selection: selection, setSelection: setSelection)
+        view.excludedFrames = excludedFrames
+        view.captureBlankEvents(capturesBlankEvents)
     }
-    static func dismantleNSView(_ view: SelectionView, coordinator: ()) { view.endSelection(restore: false) }
+    static func dismantleNSView(_ view: SelectionView, coordinator: ()) { view.captureBlankEvents(false); view.endSelection(restore: false) }
 
     final class SelectionView: NSView {
+        private var mouseMonitor: Any?
+        func captureBlankEvents(_ enabled: Bool) {
+            if !enabled {
+                if let mouseMonitor { NSEvent.removeMonitor(mouseMonitor) }
+                mouseMonitor = nil
+                return
+            }
+            guard mouseMonitor == nil else { return }
+            mouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp]) { [weak self] event in
+                guard let self, event.window === self.window, self.window != nil else { return event }
+                if event.type == .leftMouseDown {
+                    guard !HubFileDragState.isDragging, !HubWorkspaceDragState.isDragging,
+                          self.acceptsBlankPoint(self.convert(event.locationInWindow, from: nil)) else { return event }
+                    self.mouseDown(with: event)
+                    return self.gesture == nil ? event : nil
+                }
+                guard self.gesture != nil else { return event }
+                if event.type == .leftMouseDragged { self.mouseDragged(with: event) }
+                else { self.mouseUp(with: event) }
+                return nil
+            }
+        }
+
         private var context: HubFileDragContext?
         private(set) var frames: [URL: CGRect] = [:]
+        var excludedFrames: [CGRect] = []
         private var selection: Set<URL> = []
         private var setSelection: ((Set<URL>) -> Void)?
         private var bypassHitTesting = false
@@ -100,6 +128,7 @@ struct HubMarqueeSelectionBridge: NSViewRepresentable {
 
         func acceptsBlankPoint(_ point: NSPoint) -> Bool {
             !isHiddenOrHasHiddenAncestor && bounds.intersection(visibleRect).contains(point) &&
+                !excludedFrames.contains(where: { $0.contains(point) }) &&
                 !frames.values.contains(where: { $0.contains(point) })
         }
 

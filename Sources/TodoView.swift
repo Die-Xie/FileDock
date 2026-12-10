@@ -6,6 +6,43 @@ enum HubTodoDropTarget: Equatable {
     case idle, browsing, create, task(UUID)
 }
 
+private struct HubTodoAttachmentSelectionRegion {
+    var items: [URL: Anchor<CGRect>] = [:]
+    var controls: [Anchor<CGRect>] = []
+    var viewport: Anchor<CGRect>?
+    var clip: Anchor<CGRect>?
+    var taskID: UUID?
+    var extendsToBottom = false
+    var selected: Set<URL> = []
+    var update: ((Set<URL>) -> Void)?
+}
+
+private struct HubTodoAttachmentSelectionKey: PreferenceKey {
+    static var defaultValue = HubTodoAttachmentSelectionRegion()
+    static func reduce(value: inout HubTodoAttachmentSelectionRegion,
+                       nextValue: () -> HubTodoAttachmentSelectionRegion) {
+        let next = nextValue()
+        value.items.merge(next.items, uniquingKeysWith: { _, new in new })
+        value.controls.append(contentsOf: next.controls)
+        if let clip = next.clip { value.clip = clip }
+        if next.viewport != nil {
+            value.extendsToBottom = next.extendsToBottom
+            value.viewport = next.viewport
+            value.taskID = next.taskID
+            value.selected = next.selected
+            value.update = next.update
+        }
+    }
+}
+
+private extension View {
+    func todoAttachmentControl(_ enabled: Bool = true) -> some View {
+        transformAnchorPreference(key: HubTodoAttachmentSelectionKey.self, value: .bounds) { region, anchor in
+            if enabled { region.controls.append(anchor) }
+        }
+    }
+}
+
 /// Keep the editor top anchored while its clip grows or shrinks. Its controls
 /// retain their natural positions throughout a partially visible frame.
 private struct HubTodoDisclosureLayout: Layout {
@@ -248,6 +285,27 @@ struct HubTodoView<MusicBar: View, Controls: View>: View {
             .frame(minHeight: 23)
             .padding(.horizontal, 13).padding(.vertical, 7)
         }
+        .overlayPreferenceValue(HubTodoAttachmentSelectionKey.self) { region in
+            GeometryReader { geometry in
+                if let anchor = region.viewport, let taskID = region.taskID, expanded == taskID, isPresented, let update = region.update,
+                   geometry[anchor].intersects(region.clip.map { geometry[$0] } ?? geometry[anchor]) {
+                    let clip = region.clip.map { geometry[$0] } ?? geometry[anchor]
+                    let row = geometry[anchor]
+                    let area = CGRect(x: row.minX, y: row.minY, width: row.width,
+                        height: region.extendsToBottom ? max(row.height, clip.maxY - row.minY) : row.height)
+                    let viewport = area.intersection(clip)
+                    HubMarqueeSelectionBridge(context: HubFileDragContext(workspaceID: taskID, directory: nil),
+                        frames: region.items.mapValues {
+                            geometry[$0].offsetBy(dx: -viewport.minX, dy: -viewport.minY)
+                        }, selection: region.selected, setSelection: update, capturesBlankEvents: true,
+                        excludedFrames: region.controls.map {
+                            geometry[$0].offsetBy(dx: -viewport.minX, dy: -viewport.minY)
+                        })
+                        .frame(width: viewport.width, height: viewport.height)
+                        .offset(x: viewport.minX, y: viewport.minY)
+                }
+            }
+        }
         .background(HubKeyMonitor { event in
             guard isPresented else { return false }
             let shortcut = event.modifierFlags.intersection([.command, .shift, .option, .control])
@@ -454,6 +512,7 @@ struct HubTodoView<MusicBar: View, Controls: View>: View {
                 .accessibilityLabel(composerOpen && !dragging ? L("取消") : L("添加待办"))
                 .help(L("添加待办 · 也可以拖入文件"))
                 .anchorPreference(key: HubFileDropRegionKey.self, value: .bounds) { [.todoCreate: $0] }
+                .todoAttachmentControl()
             }
         }
         .animation(dropMotion.feedback, value: dropTarget)
@@ -512,7 +571,7 @@ struct HubTodoView<MusicBar: View, Controls: View>: View {
                                 reader.scrollTo(HubTodoListItem.ID.completedHeader, anchor: .center)
                             }
                         case .task(let task, let archived):
-                            row(task, archived: archived, selectable: selectable)
+                            row(task, archived: archived, selectable: selectable, extendsToBottom: item.id == items.last?.id)
                         }
                     }
                 }
@@ -521,6 +580,7 @@ struct HubTodoView<MusicBar: View, Controls: View>: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .transformAnchorPreference(key: HubFileDropRegionKey.self, value: .bounds) { $0[.todoViewport] = $1 }
+            .transformAnchorPreference(key: HubTodoAttachmentSelectionKey.self, value: .bounds) { $0.clip = $1 }
             .onAppear { if let request = store.revealRequest { reveal(request, reader: reader) } }
             .onChange(of: store.revealRequest) { if let id = $0 { reveal(id, reader: reader) } }
             .onChange(of: restoreFocus) { focus in
@@ -672,7 +732,7 @@ struct HubTodoView<MusicBar: View, Controls: View>: View {
         if store.edit(task.id, title: newTitle, note: store.task(task.id)?.note ?? task.note) { cancelRename() }
     }
 
-    private func row(_ task: HubTodo, archived: Bool, selectable: [UUID]) -> some View {
+    private func row(_ task: HubTodo, archived: Bool, selectable: [UUID], extendsToBottom: Bool) -> some View {
         let isExpanded = expanded == task.id
         let targeted = dropTarget == .task(task.id)
         let isMoving = !archived && move(for: task) != nil
@@ -702,6 +762,12 @@ struct HubTodoView<MusicBar: View, Controls: View>: View {
         }
         .anchorPreference(key: HubFileDropRegionKey.self, value: .bounds) {
             !archived || (showCompleted && archiveRowsRevealed) ? [.todoTask(task.id): $0] : [:]
+        }
+        .transformAnchorPreference(key: HubTodoAttachmentSelectionKey.self, value: .bounds) { region, anchor in
+            if isExpanded, region.taskID == task.id {
+                region.viewport = anchor
+                region.extendsToBottom = extendsToBottom
+            }
         }
         .id(HubTodoListItem.ID.task(task.id, archived: archived))
     }
@@ -762,6 +828,7 @@ struct HubTodoView<MusicBar: View, Controls: View>: View {
                 }
             }
             .frame(minHeight: 36)
+            .todoAttachmentControl(isExpanded)
             HubTodoDisclosure(expanded: isExpanded, motion: motion) {
                 HubTodoEditor(store: store, task: task, tags: tags(for: task),
                               focusedAttachment: $focusedAttachment, preview: preview)
@@ -1472,6 +1539,8 @@ private struct HubTodoEditor: View {
     let tags: [HubTodoTag]
     @Binding var focusedAttachment: HubTodoAttachment?
     let preview: (HubTodoAttachment) -> Void
+    @State private var attachmentSelection = Set<UUID>()
+    @State private var attachmentAnchor: UUID?
     @State private var note = ""
     @State private var showDate = false
     @State private var showNewTag = false
@@ -1490,6 +1559,7 @@ private struct HubTodoEditor: View {
                         .controlSize(.small)
                 }
             }
+            .todoAttachmentControl()
             HStack(spacing: 7) {
                 Button {
                     showDate.toggle()
@@ -1497,7 +1567,8 @@ private struct HubTodoEditor: View {
                 } label: {
                     Label(task.deadline == nil ? L("设置时间") : L("编辑时间"), systemImage: "calendar")
                 }
-                tagEditorMenu
+                .todoAttachmentControl()
+                tagEditorMenu.todoAttachmentControl()
                 if task.reminderLead != nil { Image(systemName: "bell").help(L("已设提醒")).foregroundStyle(.secondary) }
                 if !tags.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
@@ -1505,13 +1576,18 @@ private struct HubTodoEditor: View {
                     }
                 }
             }.controlSize(.small)
-            if showDate { HubTodoDateEditor(store: store, task: task) { showDate = false } }
-            if showNewTag { newTagEditor }
+            if showDate { HubTodoDateEditor(store: store, task: task) { showDate = false }.todoAttachmentControl() }
+            if showNewTag { newTagEditor.todoAttachmentControl() }
             Divider().opacity(0.28)
             attachments
         }
         .onAppear { note = task.note }
         .onChange(of: task.note) { note = $0 }
+        .onChange(of: task.attachments.map(\.id)) { ids in
+            attachmentSelection.formIntersection(ids)
+            if let attachmentAnchor, !ids.contains(attachmentAnchor) { self.attachmentAnchor = nil }
+            if let focusedAttachment, !ids.contains(focusedAttachment.id) { self.focusedAttachment = nil }
+        }
     }
 
     private var tagEditorMenu: some View {
@@ -1557,24 +1633,78 @@ private struct HubTodoEditor: View {
                 Spacer()
                 Button(L("添加文件…")) { chooseAttachment(replacing: nil) }
                     .disabled(store.attaching)
+                    .anchorPreference(key: HubTodoAttachmentSelectionKey.self, value: .bounds) {
+                        HubTodoAttachmentSelectionRegion(controls: [$0])
+                    }
             }.font(.callout)
             if !task.attachments.isEmpty {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 158), alignment: .leading)], alignment: .leading, spacing: 5) {
                     ForEach(task.attachments) { attachment in
                         HubTodoAttachmentTile(attachment: attachment,
-                            selected: focusedAttachment?.id == attachment.id,
-                            onSelect: { focusedAttachment = attachment },
+                            selected: attachmentSelection.contains(attachment.id),
+                            selectedURLs: { selectedFiles(for: attachment) },
+                            onSelect: {
+                                if !attachmentSelection.contains(attachment.id) { selectAttachment(attachment, modifiers: []) }
+                            },
+                            onClick: { selectAttachment(attachment, modifiers: $0) },
                             onPreview: { preview(attachment) },
                             onRelink: { chooseAttachment(replacing: attachment.id) },
                             onRemove: {
                                 if focusedAttachment?.id == attachment.id { focusedAttachment = nil }
-                                store.removeAttachment(attachment.id, from: task.id)
+                                let ids = attachmentSelection.contains(attachment.id) ? attachmentSelection : [attachment.id]
+                                store.removeAttachments(ids, from: task.id)
                             },
                             onUnavailable: { store.message = L("附件找不到，可重新关联文件。") })
+                            .anchorPreference(key: HubTodoAttachmentSelectionKey.self, value: .bounds) {
+                                HubTodoAttachmentSelectionRegion(items: [selectionKey(attachment.id): $0])
+                            }
                     }
                 }
+                .padding(.horizontal, 20)
+                .padding(.top, 16)
+                .padding(.bottom, 32)
+                .frame(maxWidth: .infinity, minHeight: 120, alignment: .topLeading)
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .transformAnchorPreference(key: HubTodoAttachmentSelectionKey.self, value: .bounds) { region, anchor in
+            guard !task.attachments.isEmpty else { return }
+            region.viewport = anchor
+            region.taskID = task.id
+            region.selected = Set(attachmentSelection.map(selectionKey))
+            region.update = { keys in
+                attachmentSelection = Set(task.attachments.filter { keys.contains(selectionKey($0.id)) }.map(\.id))
+                focusedAttachment = task.attachments.first { attachmentSelection.contains($0.id) }
+                attachmentAnchor = focusedAttachment?.id
+            }
+        }
+    }
+
+    private func selectionKey(_ id: UUID) -> URL {
+        URL(fileURLWithPath: "/filedock-todo-selection/" + id.uuidString)
+    }
+
+    private func selectAttachment(_ attachment: HubTodoAttachment, modifiers: NSEvent.ModifierFlags) {
+        let order = task.attachments.map(\.id)
+        if modifiers.contains(.shift), let anchor = attachmentAnchor,
+           let first = order.firstIndex(of: anchor), let last = order.firstIndex(of: attachment.id) {
+            let range = Set(order[min(first, last)...max(first, last)])
+            attachmentSelection = modifiers.contains(.command) ? attachmentSelection.union(range) : range
+        } else if modifiers.contains(.command) {
+            if attachmentSelection.remove(attachment.id) == nil { attachmentSelection.insert(attachment.id) }
+            attachmentAnchor = attachment.id
+        } else {
+            attachmentSelection = [attachment.id]
+            attachmentAnchor = attachment.id
+        }
+        focusedAttachment = attachmentSelection.contains(attachment.id) ? attachment :
+            task.attachments.first { attachmentSelection.contains($0.id) }
+    }
+
+    private func selectedFiles(for attachment: HubTodoAttachment) -> [URL] {
+        let items = attachmentSelection.contains(attachment.id)
+            ? task.attachments.filter { attachmentSelection.contains($0.id) } : [attachment]
+        return items.compactMap { $0.resolve() }
     }
 
     private func chooseAttachment(replacing: UUID?) {
@@ -1699,7 +1829,9 @@ private struct HubTodoDateEditor: View {
 private struct HubTodoAttachmentTile: View {
     let attachment: HubTodoAttachment
     let selected: Bool
+    let selectedURLs: () -> [URL]
     let onSelect: () -> Void
+    let onClick: (NSEvent.ModifierFlags) -> Void
     let onPreview: () -> Void
     let onRelink: () -> Void
     let onRemove: () -> Void
@@ -1727,9 +1859,13 @@ private struct HubTodoAttachmentTile: View {
         .overlay {
             if let url {
                 HubFileDragBridge(entryURL: url, context: HubFileDragContext(workspaceID: HubShortcutItem.todo.dragID, directory: nil),
-                    selectedURLs: { [url] }, selectEntry: onSelect, onClick: { _ in onSelect() }, onOpen: open)
+                    selectedURLs: selectedURLs, selectEntry: onSelect, onClick: onClick, onOpen: open)
+            } else {
+                Color.clear.contentShape(Rectangle())
+                    .onTapGesture { onClick(NSApp.currentEvent?.modifierFlags ?? []) }
             }
         }
+        .accessibilityAddTraits(selected ? .isSelected : [])
         .help(url?.path ?? attachment.path)
         .accessibilityElement(children: .combine)
         .accessibilityAction(named: L("打开"), open)

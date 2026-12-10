@@ -61,6 +61,17 @@ import Foundation
         reopened.removeAttachment(attachment.id, from: task)
         precondition(reopened.task(task)?.attachments.isEmpty == true && fm.fileExists(atPath: movedFile.path))
 
+        let secondFile = root.appendingPathComponent("second.txt")
+        try Data("second source".utf8).write(to: secondFile)
+        precondition(reopened.attach([movedFile, secondFile], to: task))
+        try await waitForAttachments(reopened)
+        let batchAttachments = reopened.task(task)!.attachments
+        precondition(batchAttachments.count == 2)
+        reopened.removeAttachments(Set(batchAttachments.map(\.id)), from: task)
+        precondition(reopened.task(task)!.attachments.isEmpty)
+        precondition(HubTodoStore(url: state).task(task)!.attachments.isEmpty)
+        precondition(fm.fileExists(atPath: movedFile.path) && fm.fileExists(atPath: secondFile.path))
+
         let missing = root.appendingPathComponent("missing.txt")
         let missingBatch = reopened.attach([movedFile, missing], to: task)
         precondition(missingBatch)

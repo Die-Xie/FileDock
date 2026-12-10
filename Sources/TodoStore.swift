@@ -426,7 +426,11 @@ final class HubTodoStore: ObservableObject {
     }
 
     func removeAttachment(_ attachment: UUID, from taskID: UUID) {
-        update(taskID) { $0.attachments.removeAll { $0.id == attachment } }
+        removeAttachments([attachment], from: taskID)
+    }
+
+    func removeAttachments(_ attachments: Set<UUID>, from taskID: UUID) {
+        update(taskID) { $0.attachments.removeAll { attachments.contains($0.id) } }
     }
 
     /// Read and bookmark files off the drag callback; commit against the current

@@ -272,6 +272,29 @@ import SwiftUI
         precondition(abs(expandedFrame.minY - initialFrame.minY) < 1 && expandedFrame.height > initialFrame.height + 35,
                      "Attaching a file should reveal details in place without scrolling the existing row")
         native.draggingExited(info)
+        presentation.setFileDragActive(false)
+        settle(host)
+        let attachmentMarquee = descendants(host).compactMap { $0 as? HubMarqueeSelectionBridge.SelectionView }.first!
+        precondition(attachmentMarquee.bounds.height >= 120, "The whole attachment section must offer a generous marquee area")
+        precondition(attachmentMarquee.bounds.width > 650, "Selection must cover the whole task row, including editor side margins")
+        precondition(attachmentMarquee.acceptsBlankPoint(CGPoint(x: 2, y: 45)), "The task left gutter above attachments must begin selection")
+        for control in attachmentMarquee.excludedFrames where attachmentMarquee.bounds.contains(CGPoint(x: control.midX, y: control.midY)) {
+            precondition(!attachmentMarquee.acceptsBlankPoint(CGPoint(x: control.midX, y: control.midY)), "Task controls must retain their mouse events")
+        }
+        let blank = CGPoint(x: 2, y: 45)
+        precondition(attachmentMarquee.acceptsBlankPoint(blank))
+        func sendAttachmentMouse(_ type: NSEvent.EventType, at point: CGPoint) {
+            let event = NSEvent.mouseEvent(with: type, location: attachmentMarquee.convert(point, to: nil),
+                modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
+            NSApp.sendEvent(event)
+        }
+        let end = CGPoint(x: attachmentMarquee.bounds.maxX - 2, y: attachmentMarquee.bounds.maxY - 2)
+        sendAttachmentMouse(.leftMouseDown, at: blank)
+        sendAttachmentMouse(.leftMouseDragged, at: end)
+        precondition(attachmentMarquee.selectionRectangle != nil, "Attachment editor must draw the marquee from native mouse events")
+        sendAttachmentMouse(.leftMouseUp, at: end)
+        precondition(attachmentMarquee.selectionRectangle == nil)
         store.revealRequest = .init(id: nextTask, scrollToTask: false)
         try await Task.sleep(nanoseconds: 300_000_000)
         settle(host)
