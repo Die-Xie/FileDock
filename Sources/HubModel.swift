@@ -99,6 +99,7 @@ struct HubSettings: Codable, Equatable {
     var clickWakeWhenSuppressed: Bool? = false
     var stagingWorkspaceID: UUID? = nil
     var stagingEnabled: Bool? = true
+    var removeEmptyStagingGroups: Bool? = nil
     var stagingViewMode: HubViewMode? = nil
     var todoShortcutEnabled: Bool? = nil
     var resolvedTodoShortcutEnabled: Bool { todoShortcutEnabled ?? false }
@@ -154,6 +155,7 @@ struct HubSettings: Codable, Equatable {
     }
     var resolvedSuppressHoverInFullScreen: Bool { suppressHoverInFullScreen ?? true }
     var resolvedClickWakeWhenSuppressed: Bool { clickWakeWhenSuppressed ?? false }
+    var resolvedRemoveEmptyStagingGroups: Bool { removeEmptyStagingGroups ?? true }
     var resolvedStagingEnabled: Bool { stagingEnabled ?? true }
     var resolvedFoldersFirst: Bool { foldersFirst ?? true }
     var resolvedNotchIntegrationStyle: String {
@@ -204,6 +206,18 @@ struct HubStagingColumns: Codable, Equatable {
     // restore automatic sizing if that was how the board started.
     var automaticBaseCount: Int? = nil
 
+    var cardHeights: [String: Double]? = nil
+
+    func height(for id: UUID?) -> CGFloat? {
+        cardHeights?[id?.uuidString ?? "ungrouped"].map { CGFloat($0) }
+    }
+
+    mutating func setHeight(_ height: CGFloat?, for id: UUID?) {
+        var heights = cardHeights ?? [:]
+        heights[id?.uuidString ?? "ungrouped"] = height.map { Double(min(8192, max(94, $0))) }
+        cardHeights = heights.isEmpty ? nil : heights
+    }
+
     func removingColumn(at index: Int, visibleCount: Int) -> Self {
         var result = self
         let remaining = visibleCount - 1
@@ -224,7 +238,8 @@ struct HubStagingColumns: Codable, Equatable {
         (count.map { (1...6).contains($0) } ?? true) &&
         (automaticBaseCount.map { $0 >= 1 && $0 < (count ?? 0) } ?? true) &&
         (widths.isEmpty || (2...6).contains(widths.count)) &&
-        widths.allSatisfy { $0.isFinite && $0 > 0 }
+        widths.allSatisfy { $0.isFinite && $0 > 0 } &&
+        (cardHeights?.allSatisfy { (94...8192).contains($0.value) } ?? true)
     }
 }
 
@@ -296,13 +311,15 @@ struct Workspace: Identifiable, Codable, Equatable {
     // Work from the complete saved board, never from filtered or clipped rows.
     // A single remaining card should also be free to split again on the next add.
     fileprivate mutating func compactStagingColumns(afterRemoving removed: HubStagingSlot? = nil) {
+        var columns = stagingColumns ?? .init()
+        if let removed { columns.setHeight(nil, for: removed.id) }
+        stagingColumns = columns == .init() ? nil : columns
         guard stagingGroups?.isEmpty == false else {
             stagingSlots = nil
-            stagingColumns = nil
+            stagingColumns = columns.height(for: nil) == nil ? nil : .init(cardHeights: columns.cardHeights)
             return
         }
         let total = (stagingGroups?.count ?? 0) + 1
-        var columns = stagingColumns ?? .init()
         let pins = stagingSlots?.compactMap(\.column) ?? []
         let largest = max(pins.max() ?? 0, removed?.column ?? 0)
         guard largest < 6 else { return }
@@ -329,6 +346,23 @@ struct Workspace: Identifiable, Codable, Equatable {
         }
         if !slots.isEmpty { stagingSlots = slots }
         stagingColumns = columns == .init() ? nil : columns
+    }
+
+    // Compare saved membership, never visible rows. A freshly created card
+    // remains available until the user actually empties it.
+    fileprivate mutating func removeEmptiedGroups(since previous: Workspace, enabled: Bool) {
+        guard enabled, let groups = stagingGroups, let before = previous.stagingGroups else { return }
+        let occupied = Set(before.lazy.filter { !$0.paths.isEmpty }.map(\.id))
+        for group in groups where group.paths.isEmpty && occupied.contains(group.id) {
+            removeCard(group.id)
+        }
+    }
+
+    fileprivate mutating func removeCard(_ id: UUID) {
+        let slots = stagingSlots ?? HubStagingSlot.automatic(stagingGroups ?? [])
+        guard let removed = slots.first(where: { $0.id == id }) else { return }
+        arrangeCards(slots.filter { $0.id != id })
+        compactStagingColumns(afterRemoving: removed)
     }
 
     fileprivate mutating func reconcileStagingGroups(remap: (String) -> String = { $0 }) {
@@ -1686,11 +1720,10 @@ private enum HubFileModelUndoChange {
         guard groups != workspace.stagingGroups else { return true }
         let undo = fileModelUndoSnapshot()
         var updated = workspace
-        updated.stagingGroups = groups.isEmpty ? nil : groups
-        if !groups.contains(where: { $0.id == id }) {
-            let slots = workspace.stagingSlots
-            if let slots { updated.arrangeCards(slots.filter { $0.id != id }) }
-            updated.compactStagingColumns(afterRemoving: slots?.first { $0.id == id })
+        if groups.contains(where: { $0.id == id }) {
+            updated.stagingGroups = groups
+        } else {
+            updated.removeCard(id)
         }
         workspaces[index] = updated
         rememberFileOperationUndo(from: undo)
@@ -1757,6 +1790,7 @@ private enum HubFileModelUndoChange {
             }
             updated.stagingGroups = groups.isEmpty ? nil : groups
             if case .create(_, let slots) = placement { updated.arrangeCards(slots) }
+            updated.removeEmptiedGroups(since: workspace, enabled: settings.resolvedRemoveEmptyStagingGroups)
             let known = Set(workspace.referencePaths)
             for file in files where !known.contains(file.path) { remember(file) }
         }
@@ -1783,6 +1817,7 @@ private enum HubFileModelUndoChange {
         var updated = workspaces[index]
         updated.referencePaths.removeAll { paths.contains(URL(fileURLWithPath: $0).standardizedFileURL.path) }
         updated.reconcileStagingGroups()
+        updated.removeEmptiedGroups(since: workspaces[index], enabled: settings.resolvedRemoveEmptyStagingGroups)
         workspaces[index] = updated
         if let undo { rememberFileOperationUndo(from: undo) }
         if isStagingRoot { refresh() }
@@ -1875,6 +1910,7 @@ private enum HubFileModelUndoChange {
         for index in updated.indices {
             updated[index].referencePaths = uniquePaths(updated[index].referencePaths.map(relocated))
             updated[index].reconcileStagingGroups(remap: relocated)
+            updated[index].removeEmptiedGroups(since: workspaces[index], enabled: settings.resolvedRemoveEmptyStagingGroups)
             if let root = updated[index].rootPath { updated[index].rootPath = relocated(root) }
             if let orders = updated[index].directoryOrders {
                 let moves: (String) -> Bool = { $0 == oldPath || (includingChildren && $0.hasPrefix(oldPath + "/")) }
@@ -1948,6 +1984,7 @@ private enum HubFileModelUndoChange {
         if updated.name.isEmpty && updated.symbol.isEmpty && updated.customIconPath == nil { errorMessage = L("请至少保留工作区名称或图标。"); return }
         updated.referencePaths = uniquePaths(updated.referencePaths)
         updated.reconcileStagingGroups()
+        updated.removeEmptiedGroups(since: workspaces[index], enabled: settings.resolvedRemoveEmptyStagingGroups)
         guard canStoreReferences(updated.referencePaths) else { return }
         // Capture a legacy name-based favorite only after admission succeeds.
         bindFavoriteWorkspaceIfNeeded()
@@ -2670,6 +2707,7 @@ private enum HubFileModelUndoChange {
                 case .references(let value): total += value.historyBytes
                 case .order(let value): total += ((value.prior ?? []) + (value.expected ?? [])).reduce(0) { $0 + $1.utf8.count + 32 }
                 case .stagingColumns(_, let prior, let expected):
+                    total += 128 * ((prior?.cardHeights?.count ?? 0) + (expected?.cardHeights?.count ?? 0))
                     total += 80 + ((prior?.widths.count ?? 0) + (expected?.widths.count ?? 0)) * MemoryLayout<Double>.stride
                 case .manualOrder: total += 32
                 }
@@ -3127,6 +3165,7 @@ private enum HubFileModelUndoChange {
             for index in updated.indices {
                 updated[index].referencePaths.removeAll(where: removed)
                 updated[index].reconcileStagingGroups()
+                updated[index].removeEmptiedGroups(since: workspaces[index], enabled: settings.resolvedRemoveEmptyStagingGroups)
             }
             if workspaces != updated { workspaces = updated }
             // Do not let saved bookmarks silently follow deleted references

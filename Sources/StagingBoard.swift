@@ -212,11 +212,10 @@ struct HubStagingBoard<Row: View>: View {
         let groups = Dictionary(uniqueKeysWithValues: model.stagingGroups.enumerated().map { ($0.element.id, $0) })
         let slots = model.stagingSlots
         let edge = surface.edgePreview
-        // Keep grid cells and their thumbnail requests mounted while skimming
-        // the edge. Only the proposed track needs to change before release.
-        let liveEdge = model.activeFileView == .grid ? nil : edge
-        let visibleSlots = liveEdge?.slots ?? slots
-        let preference = liveEdge?.columns ?? surface.preview ?? model.stagingColumns
+        // Preview only the proposed track. Rebuilding row and preview panes
+        // while crossing the edge interrupts the drag and resets inner scrolling.
+        let visibleSlots = surface.resizingSlots ?? slots
+        let preference = surface.preview ?? model.stagingColumns
         // Pinned grid cards know their destination width before the old
         // geometry callback fires. Avoid laying out the old grid at a new width.
         let tracks = HubStagingTracks(width: boardWidth, cards: visibleSlots.count, preference: preference)
@@ -239,7 +238,7 @@ struct HubStagingBoard<Row: View>: View {
                         .onChange(of: geometry.size.width) { boardWidth = $0 }
                 })
                 .animation(motion.selection, value: preference.count)
-                .animation(motion.selection, value: visibleSlots)
+                .animation(motion.selection, value: slots)
                 .animation(motion.selection, value: model.activeFileView)
                 .animation(motion.selection, value: buckets.mapValues(\.count))
                 .animation(nil, value: motion.enabled)
@@ -292,7 +291,8 @@ struct HubStagingBoard<Row: View>: View {
     }
 
     private func card(_ group: HubStagingGroup?, entries: [FileEntry], position: Int?, gridWidth: CGFloat?) -> some View {
-        HubStagingCard(model: model, group: group, position: position, gridWidth: gridWidth, entries: entries, filtered: filtered,
+        HubStagingCard(model: model, surface: surface,
+                       group: group, position: position, gridWidth: gridWidth, entries: entries, filtered: filtered,
                        edit: $edit, receive: receive, row: row, lightweight: lightweight, quickLook: quickLook)
     }
 }
@@ -300,6 +300,9 @@ struct HubStagingBoard<Row: View>: View {
 @MainActor
 private struct HubStagingCard<Row: View>: View {
     @ObservedObject var model: HubModel
+    let surface: HubStagingSurface
+    @State private var liveHeight: CGFloat?
+    private var customHeight: CGFloat? { liveHeight ?? model.stagingColumns.height(for: group?.id) }
     let group: HubStagingGroup?
     let position: Int?
     let gridWidth: CGFloat?
@@ -312,7 +315,6 @@ private struct HubStagingCard<Row: View>: View {
     let quickLook: (URL) -> Void
     @Environment(\.colorScheme) private var scheme
     @Environment(\.hubInterfaceMotion) private var motion
-    @State private var expanded = false
     @State private var dropSize: CGSize = .zero
     @State private var targeted = false
     @State private var hovered = false
@@ -325,12 +327,14 @@ private struct HubStagingCard<Row: View>: View {
         let palette: [Color] = [.blue, .teal, .orange, .purple, .pink, .indigo]
         return palette[max(0, group.paletteIndex ?? position ?? 0) % palette.count]
     }
-    @State private var previewRows = Set<URL>()
     private var gridColumns: Int {
         max(1, Int(((gridWidth ?? dropSize.width) - 8) / max(84, model.settings.iconSize + 44)))
     }
     private var previewCount: Int { model.activeFileView == .grid ? gridColumns * 2 : 4 }
     private var previewHeight: CGFloat { model.activeFileView == .grid ? model.stagingTileHeight * 2 + 4 : 123 }
+
+    // Header, divider, row padding and bottom grip.
+    private var paneHeight: CGFloat { customHeight.map { $0 - 57 } ?? previewHeight }
 
     private var cells: some View {
         ForEach(entries) { entry in
@@ -351,12 +355,15 @@ private struct HubStagingCard<Row: View>: View {
     }
 
     private var previewPane: some View {
-        let width = min(240, max(62, dropSize.width * 0.38))
+        let width = min(240, max(62, (gridWidth ?? dropSize.width) * 0.38))
+        let iconSize = min(76, width - 16, max(16, paneHeight - 44))
         return VStack(spacing: 6) {
             if let entry = entries.first(where: { model.selectedIDs.contains($0.url) }) {
                 Button { quickLook(entry.url) } label: {
-                    HubFileIcon(entry: entry, size: min(76, width - 16), allowsThumbnail: !model.isCloudPlaceholder(entry),
+                    HubFileIcon(entry: entry, size: 76, allowsThumbnail: !model.isCloudPlaceholder(entry),
                                 lightweight: lightweight)
+                        .scaleEffect(iconSize / 76)
+                        .frame(width: iconSize, height: iconSize)
                 }.buttonStyle(.plain).disabled(!entry.exists || model.isCloudPlaceholder(entry))
                     .help(L("在独立窗口快速查看"))
                 Text(entry.name).font(.system(size: 11, weight: .medium)).truncationMode(.middle).lineLimit(1)
@@ -367,26 +374,27 @@ private struct HubStagingCard<Row: View>: View {
             }
         }
         .padding(.horizontal, 5)
-        .frame(width: width, height: 123)
+        .frame(width: width, height: paneHeight)
+        .clipped()
         .foregroundStyle(.secondary)
     }
 
     private var compactRows: some View {
-        ScrollView(.vertical, showsIndicators: model.settings.showScrollbar) {
-            fileRows
+        let selected = model.selectedIDs.isEmpty ? [] : entries.compactMap {
+            model.selectedIDs.contains($0.url) ? $0.url : nil
         }
-        .frame(height: previewHeight)
-        .overlayPreferenceValue(StagingSelectionKey.self) { region in
-            GeometryReader { geometry in
-                let viewport = CGRect(origin: .zero, size: geometry.size)
-                let visible = Set(region.items.compactMap { item -> URL? in
-                    let frame = geometry[item.value]
-                    return frame.intersects(viewport) ? item.key : nil
-                })
-                Color.clear.onAppear { previewRows = visible }
-                    .onChange(of: visible) { previewRows = $0 }
-                    .onDisappear { previewRows.removeAll() }
-            }.allowsHitTesting(false)
+        return ScrollViewReader { proxy in
+            ScrollView(.vertical, showsIndicators: model.settings.showScrollbar) {
+                fileRows
+            }
+            .frame(height: paneHeight)
+            // Moving selected files into a short card can mount this scroller
+            // for the first time without changing the selection.
+            .task(id: selected) {
+                guard let url = selected.last, selected.count < entries.count else { return }
+                await Task.yield()
+                if !Task.isCancelled { proxy.scrollTo(url) }
+            }
         }
         .transformAnchorPreference(key: StagingSelectionKey.self, value: .bounds) { selection, clip in
             for url in selection.items.keys { selection.clips[url] = clip }
@@ -396,8 +404,6 @@ private struct HubStagingCard<Row: View>: View {
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
-        let selectedBeyondPreview: Set<URL> = model.selectedIDs.isEmpty ? [] :
-            Set(entries.dropFirst(previewCount).compactMap { model.selectedIDs.contains($0.url) ? $0.url : nil })
         VStack(spacing: 0) {
             header
                 .padding(.horizontal, 10).frame(height: 38)
@@ -412,41 +418,33 @@ private struct HubStagingCard<Row: View>: View {
                     Image(systemName: "tray.and.arrow.down").font(.system(size: 21, weight: .light))
                     Text(L("拖入文件或文件夹")).font(.callout)
                 }.foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, minHeight: 84)
+                .frame(maxWidth: .infinity, minHeight: customHeight.map { $0 - 45 } ?? 84)
             } else {
                 HStack(alignment: .top, spacing: 4) {
                     Group {
-                        if !expanded && entries.count > previewCount { compactRows }
+                        if customHeight != nil || entries.count > previewCount { compactRows }
                         else { fileRows }
                     }
                     .transformAnchorPreference(key: HubFileDropRegionKey.self, value: .bounds) { $0[.stagingRows(group?.id)] = $1 }
                     .clipped()
                     if model.activeFileView == .columns {
-                        Divider().frame(height: 123)
+                        Divider().frame(height: paneHeight)
                         previewPane
                     }
                 }
                 .padding(6)
-                if entries.count > previewCount {
-                    Button {
-                        withAnimation(motion.selection) { expanded.toggle() }
-                        if !expanded {
-                            model.selectedIDs.subtract(entries.dropFirst(previewCount).map(\.url))
-                        }
-                    } label: {
-                        HStack(spacing: 5) {
-                            Text(expanded ? L("收起分组") : L("显示全部 \(entries.count) 项"))
-                                .contentTransition(.identity)
-                            Image(systemName: "chevron.down").font(.system(size: 9, weight: .medium))
-                                .rotationEffect(.degrees(expanded ? 180 : 0))
-                        }.font(.system(size: 11, weight: .medium))
-                            .frame(maxWidth: .infinity, minHeight: 24).contentShape(Rectangle())
-                    }.buttonStyle(HubToolbarButtonStyle()).foregroundStyle(.secondary)
-                        .padding(.horizontal, 6).padding(.bottom, 5).stagingControl()
-                }
             }
         }
+        .padding(.bottom, 6)
         .frame(maxWidth: .infinity, alignment: .topLeading)
+        .overlay(alignment: .bottom) {
+            HubStagingColumnGrip(model: model, surface: surface, dividerIndex: -1, card: HubStagingSlot(id: group?.id),
+                                 liveHeight: $liveHeight)
+                .frame(maxWidth: .infinity).frame(height: 11)
+                .padding(.horizontal, 10)
+                .stagingControl()
+                .help(L("拖动调整卡片高度，双击恢复自动高度"))
+        }
         .background {
             shape.fill(scheme == .dark ? Color.white.opacity(0.055) : Color.white.opacity(0.50))
             shape.fill(tint.opacity(0.022))
@@ -462,20 +460,21 @@ private struct HubStagingCard<Row: View>: View {
             $0[.stagingGroup(group?.id)] = $1
         }
         .background(GeometryReader { geometry in
-            Color.clear.onAppear { dropSize = geometry.size }.onChange(of: geometry.size) { dropSize = $0 }
+            // Row layouts need drop bounds only after the drag. Avoid feeding
+            // each intermediate size back through another state/layout pass.
+            let resizing = liveHeight != nil || surface.preview != nil
+            Color.clear.onAppear { dropSize = geometry.size }
+                .onChange(of: geometry.size) { size in
+                    if !resizing || (model.activeFileView != .list && gridWidth == nil && size.width != dropSize.width) {
+                        dropSize = size
+                    }
+                }
+                .onChange(of: resizing) { active in if !active { dropSize = geometry.size } }
         })
         .onDrop(of: HubWorkspaceFileDropDelegate.contentTypes, delegate: HubContentFileDropDelegate(
             size: dropSize, types: HubWorkspaceFileDropDelegate.contentTypes,
             targeted: { targeted = $0 }, receive: { receive(group?.id, $0) },
             accepts: { model.stagingCardsActive && !model.stagingTransferInProgress }))
-        // Moving an already-selected file can change the card without
-        // changing the selection. Keep all selected rows accessible.
-        .onAppear { if !selectedBeyondPreview.isEmpty { expanded = true } }
-        .onChange(of: selectedBeyondPreview) { selected in
-            if !expanded && !selected.isSubset(of: previewRows) {
-                withAnimation(motion.selection) { expanded = true }
-            }
-        }
         .alert(L("解散「\(title)」？"), isPresented: $confirmDissolve) {
             Button(L("取消"), role: .cancel) {}
             Button(L("解散分组")) { if let group { model.removeStagingGroup(group.id) } }
@@ -520,7 +519,6 @@ private struct HubStagingCard<Row: View>: View {
         if !entries.isEmpty {
             Divider()
             HubMenuButton(filtered ? L("选择组内匹配项") : L("全选组内项目"), systemImage: "checkmark.circle") {
-                expanded = true
                 model.selectedIDs = Set(urls)
             }
             HubMenuButton(filtered ? L("复制组内匹配项到…") : L("复制整组到…"), systemImage: "doc.on.doc") {

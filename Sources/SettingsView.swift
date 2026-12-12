@@ -291,6 +291,12 @@ struct HubSettingsView: View {
                 Toggle("AirDrop", isOn: Binding(get: { model.settings.resolvedAirDropEnabled }, set: { model.settings.airDropEnabled = $0 }))
                 note(L("与面板「＋」菜单同步。关闭入口保留收藏和暂存内容；拖动已显示的图标可调整顺序。"))
             }
+            section(L("文件暂存区")) {
+                Toggle(L("自动移除空卡片"), isOn: Binding(
+                    get: { model.settings.resolvedRemoveEmptyStagingGroups },
+                    set: { model.settings.removeEmptyStagingGroups = $0 }))
+                note(L("移出最后一个文件时自动移除分组。保留「未分组」和新建的空卡片。"))
+            }
             section(L("浏览与排序")) {
                 Toggle(L("显示隐藏文件"), isOn: $model.showHiddenFiles)
                 Toggle(L("显示颜色标签筛选"), isOn: Binding(get: { model.settings.resolvedColorLabelFilterEnabled }, set: { model.settings.colorLabelFilterEnabled = $0 }))

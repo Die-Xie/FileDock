@@ -7,6 +7,10 @@ struct HubStagingGridFrames {
     var panes: [UUID?: CGRect] = [:]
     var items: [URL: CGRect] = [:]
 
+    // Lists and preview columns travel as a single clipped body.
+    // Only grid cells need individual frames when they wrap.
+    init() {}
+
     init(_ regions: [HubFileDropRegion: Anchor<CGRect>], in geometry: GeometryProxy) {
         for (key, anchor) in regions {
             switch key {

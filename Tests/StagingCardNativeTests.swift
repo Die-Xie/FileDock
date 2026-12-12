@@ -61,8 +61,8 @@ import SwiftUI
         precondition(routers.count == 1, "Card and tab drops must share the native file destination")
         let router = routers[0]
         func row(_ url: URL, line: Int = #line) -> HubFileDragBridge.FileDragView {
-            // Expanded rows in a lazy stack can arrive one display cycle
-            // after an animated disclosure, especially under compiler load.
+            // Rows in a lazy stack can arrive one display cycle
+            // after scrolling, especially under compiler load.
             for _ in 0..<20 {
                 if let view = descendants(host).compactMap({ $0 as? HubFileDragBridge.FileDragView })
                     .first(where: { $0.entryURL.standardizedFileURL == url.standardizedFileURL && !$0.visibleRect.isEmpty }) {
@@ -276,7 +276,7 @@ import SwiftUI
         let raised = cardFrame(research[0], title: "研究资料")
         precondition(shorter.height + 18 < topLeft.height && abs(raised.minY - shorter.maxY - leftGap) < 2)
 
-        // Selecting a file beyond the four-row preview expands the card.
+        // Scroll to selections without expanding the card.
         let extra = try ["周报.md", "校样.md", "时间表.csv", "访谈记录.txt"].map(document)
         precondition(model.stageFiles(extra))
         model.selectedIDs = []
@@ -315,40 +315,16 @@ import SwiftUI
         settle(host)
         model.selectedIDs = [six[5].url]
         settle(host)
-        let expanded = cardFrame(six[5].url, title: L("未分组"))
-        precondition(expanded.height > collapsed.height + 40)
-
-        // Send AppKit clicks to this off-screen test window only. Folding
-        // must also clear the selection of rows that are about to disappear.
+        precondition(abs(cardFrame(six[5].url, title: L("未分组")).height - collapsed.height) < 2)
+        precondition(inner.contentView.bounds.minY > 0, "Selection should scroll inside the card")
         window.setFrameOrigin(CGPoint(x: -5000, y: -5000))
         window.makeKeyAndOrderFront(nil)
         settle(host)
-        func clickDisclosure(in card: CGRect) {
-            let point = router.convert(CGPoint(x: card.midX, y: card.maxY - 17), to: nil)
-            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
-                let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
-                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
-                    context: nil, eventNumber: 1, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0)!
-                window.sendEvent(event)
-            }
-            settle(host)
-        }
-        clickDisclosure(in: expanded)
-        let folded = cardFrame(six[0].url, title: L("未分组"))
-        precondition(abs(folded.height - collapsed.height) < 2 && model.selectedIDs.isEmpty)
-        clickDisclosure(in: folded)
-        let reopened = cardFrame(six[5].url, title: L("未分组"))
-        precondition(abs(reopened.height - expanded.height) < 2)
-        clickDisclosure(in: reopened)
-        precondition(abs(cardFrame(six[0].url, title: L("未分组")).height - collapsed.height) < 2)
-
-        // Selecting both hidden rows should reveal both. Moving them to the
-        // four-item card changes that card's contents but not the selection.
         let pair = six.suffix(2).map(\.url)
         model.selectedIDs = Set(pair)
         settle(host)
         let selectedFrame = cardFrame(pair[1], title: L("未分组"))
-        precondition(abs(selectedFrame.height - expanded.height) < 2)
+        precondition(abs(selectedFrame.height - collapsed.height) < 2)
         precondition(model.stageFiles(pair, in: id))
         settle(host)
         precondition(model.selectedIDs == Set(pair))
@@ -356,8 +332,8 @@ import SwiftUI
         if let output { try capture(host, in: output, name: "moved-selection") }
         for url in pair {
             let moved = cardFrame(url, title: name)
-            precondition(abs(moved.height - expanded.height) < 2,
-                         "Moving selected rows into a collapsed card must reveal them without a second click")
+            precondition(abs(moved.height - collapsed.height) < 2,
+                         "Moving selected rows must preserve the card height")
         }
 
         // Leave free space below each column for both external and same-board
@@ -444,10 +420,10 @@ import SwiftUI
         let handlePoint = handle.superview!.convert(from, from: router)
         precondition(handle.hitTest(handlePoint) === handle)
         precondition(handle.hitTest(handle.superview!.convert(center(row(loose[0])), from: router)) == nil)
-        func mouse(_ type: NSEvent.EventType, at point: CGPoint) -> NSEvent {
+        func mouse(_ type: NSEvent.EventType, at point: CGPoint, clicks: Int = 1) -> NSEvent {
             NSEvent.mouseEvent(with: type, location: router.convert(point, to: nil), modifierFlags: [],
                 timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
-                context: nil, eventNumber: 1, clickCount: 1, pressure: type == .leftMouseUp ? 0 : 1)!
+                context: nil, eventNumber: 1, clickCount: clicks, pressure: type == .leftMouseUp ? 0 : 1)!
         }
         let gridSurface = descendants(host).compactMap { ($0 as? HubStagingColumnGrip.GripView)?.surface }.first!
         let beforeMove = model.stagingSlots
@@ -455,6 +431,101 @@ import SwiftUI
         router.currentEventIsLocalPress = { true }
         let headerPoint = host.superview!.convert(from, from: router)
         precondition(host.hitTest(headerPoint) === handle, "The actual card header must receive the initial press")
+        func testCardHeight() {
+            let grip = descendants(host).compactMap { $0 as? HubStagingColumnGrip.GripView }
+                .first { $0.card != nil && $0.card?.id == nil }!
+            let start = center(grip)
+            let end = CGPoint(x: start.x, y: start.y + 52)
+            precondition(host.hitTest(host.superview!.convert(start, from: router)) === grip, "Card grip must receive mouse down")
+            let writes = model.configurationWriteCount
+            let indicator = grip.layer!.sublayers!.first { $0.name == "resizeGrip" }!
+            let event = mouse(.mouseMoved, at: start)
+            grip.mouseExited(with: event)
+            settle(host)
+            grip.mouseEntered(with: event)
+            precondition(indicator.bounds.width == 38)
+            if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                CATransaction.flush()
+                RunLoop.main.run(until: Date().addingTimeInterval(0.045))
+                let intermediate = indicator.presentation()!.bounds.width
+                precondition(intermediate > 30 && intermediate < 38)
+                grip.mouseExited(with: event)
+                let feedback = indicator.animation(forKey: "feedback") as! CAAnimationGroup
+                let length = feedback.animations!.first as! CABasicAnimation
+                let origin = (length.fromValue as! NSValue).sizeValue.width
+                precondition(origin >= intermediate && origin < 38)
+                precondition((feedback.animations!.last as! CABasicAnimation).keyPath == "backgroundColor")
+            } else {
+                precondition(indicator.animationKeys()?.isEmpty != false)
+                grip.mouseExited(with: event)
+            }
+            settle(host)
+            precondition(indicator.bounds.width == 30)
+            for cancel in [true, false] {
+                grip.mouseDown(with: mouse(.leftMouseDown, at: start))
+                grip.mouseDragged(with: mouse(.leftMouseDragged, at: CGPoint(x: start.x, y: start.y + 1)))
+                precondition(grip.liveHeight?.wrappedValue != nil)
+                grip.mouseDragged(with: mouse(.leftMouseDragged, at: end))
+                precondition(grip.gripRect.size == CGSize(width: 44, height: 3))
+                precondition(abs((grip.liveHeight?.wrappedValue ?? 0) - left.height - 52) < 2)
+                settle(host)
+                let resized = gridSurface.placement!.cards[nil]!
+                precondition(abs(resized.height - left.height - 52) < 2, "Height must follow pointer")
+                precondition(model.configurationWriteCount == writes)
+                if cancel { grip.cancelOperation(nil) }
+                grip.mouseUp(with: mouse(.leftMouseUp, at: end))
+                settle(host)
+                precondition(model.configurationWriteCount == writes + (cancel ? 0 : 1))
+                if !cancel {
+                    let saved = model.stagingColumns
+                    precondition(saved.height(for: nil) != nil)
+                    precondition(makeTestModel(storageURL: storage).stagingColumns == saved)
+                    grip.mouseDown(with: mouse(.leftMouseDown, at: center(grip), clicks: 2))
+                    settle(host)
+                    precondition(model.stagingColumns.height(for: nil) == nil)
+                    precondition(model.undoLastFileDrop())
+                    settle(host)
+                    precondition(model.stagingColumns == saved)
+                    precondition(model.undoLastFileDrop())
+                    settle(host)
+                }
+                precondition(model.stagingSlots == beforeMove && model.stagingColumns.height(for: nil) == nil)
+            }
+        }
+        testCardHeight()
+        // Dissolve only after a named card enters the toolbar target and
+        // is released there. Neither cancellation nor a near miss may edit.
+        let dissolvePoint = router.convert(CGPoint(x: handle.bounds.midX, y: -22), from: handle)
+        let namedHeader = CGPoint(x: right.minX + 36, y: right.minY + 17)
+        let originalGroups = model.stagingGroups
+        let originalFiles = model.stagedURLs
+        for start in [from, namedHeader] {
+            handle.mouseDown(with: mouse(.leftMouseDown, at: start))
+            handle.mouseDragged(with: mouse(.leftMouseDragged, at: dissolvePoint))
+            precondition(gridSurface.dissolve.state == (start == from ? .hidden : .targeted))
+            handle.cancelOperation(nil)
+            handle.mouseUp(with: mouse(.leftMouseUp, at: dissolvePoint))
+            precondition(gridSurface.dissolve.state == .hidden && model.stagingGroups == originalGroups)
+        }
+        handle.mouseDown(with: mouse(.leftMouseDown, at: namedHeader))
+        handle.mouseDragged(with: mouse(.leftMouseDragged, at: dissolvePoint))
+        let miss = CGPoint(x: dissolvePoint.x + 130, y: dissolvePoint.y)
+        handle.mouseDragged(with: mouse(.leftMouseDragged, at: miss))
+        precondition(gridSurface.dissolve.state == .ready)
+        handle.mouseUp(with: mouse(.leftMouseUp, at: miss))
+        precondition(model.stagingGroups == originalGroups)
+        handle.mouseDown(with: mouse(.leftMouseDown, at: namedHeader))
+        handle.mouseDragged(with: mouse(.leftMouseDragged, at: dissolvePoint))
+        settle(host)
+        if let output { try capture(host, in: output, name: "dissolve-target") }
+        handle.mouseUp(with: mouse(.leftMouseUp, at: dissolvePoint))
+        settle(host)
+        precondition(gridSurface.dissolve.state == .hidden && model.stagingGroupID(for: folder) == nil)
+        precondition(model.stagingGroups.count == originalGroups.count - 1 && model.stagedURLs == originalFiles)
+        precondition(model.undoLastFileDrop())
+        settle(host)
+        precondition(model.stagingGroups == originalGroups && model.stagingSlots == beforeMove)
+
         // Moving a grid card must reuse the floating badge and keep grid
         // geometry stable, including while previewing a new edge column.
         model.activeFileView = .grid
@@ -572,6 +643,24 @@ import SwiftUI
         precondition(model.arrangeStagingCards(beforeMove, columns: originalColumns))
         model.activeFileView = .list
         settle(host)
+        if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            for mode in [HubViewMode.columns, .list] {
+                model.activeFileView = mode
+                settle(host)
+                let frames = gridSurface.placement!.cards
+                let start = router.convert(CGPoint(x: frames[nil]!.minX + 40, y: frames[nil]!.minY + 18), from: handle)
+                handle.mouseDown(with: mouse(.leftMouseDown, at: start))
+                handle.mouseDragged(with: mouse(.leftMouseDragged, at: CGPoint(x: 6, y: start.y)))
+                settle(host)
+                precondition(gridSurface.edgePreview != nil && gridSurface.placement!.cards == frames)
+                handle.mouseDragged(with: mouse(.leftMouseDragged, at: to))
+                handle.mouseUp(with: mouse(.leftMouseUp, at: to))
+                precondition(handle.layer?.sublayers?.contains { $0.name == "stagingMove" } == true)
+                settle(host)
+                precondition(model.undoLastFileDrop())
+                settle(host)
+            }
+        }
         let gap = CGPoint(x: from.x, y: left.maxY + 4)
         handle.mouseDown(with: mouse(.leftMouseDown, at: from))
         handle.mouseDragged(with: mouse(.leftMouseDragged, at: gap))
@@ -614,7 +703,7 @@ import SwiftUI
             let slots = model.stagingSlots
             func dividers() -> [HubStagingColumnGrip.GripView] {
                 descendants(host).compactMap { $0 as? HubStagingColumnGrip.GripView }
-                    .filter { !$0.visibleRect.isEmpty }
+                    .filter { $0.card == nil && !$0.visibleRect.isEmpty }
             }
             let firstThree = slots.prefix(3).map { slot in
                 let url = model.visibleStagingBuckets[slot.id]!.first!.url
@@ -639,8 +728,14 @@ import SwiftUI
                 let writes = model.configurationWriteCount
                 grip.mouseDown(with: mouse(.leftMouseDown, at: start))
                 grip.mouseDragged(with: mouse(.leftMouseDragged, at: CGPoint(x: start.x + dx / 2, y: start.y)))
+                let halfway = gridSurface.preview
                 grip.mouseDragged(with: mouse(.leftMouseDragged, at: end))
+                precondition(gridSurface.preview != halfway, "Latest drag position must not wait for a timer")
+                precondition(grip.gripRect.size == CGSize(width: 3, height: 44))
                 settle(host)
+                let grips = descendants(host).compactMap { $0 as? HubStagingColumnGrip.GripView }
+                precondition(grips.filter { $0.highlighted } == [grip])
+                if let output, !cancel { try? capture(host, in: output, name: "active-divider") }
                 precondition(model.configurationWriteCount == writes, "Previewing a split must not save it")
                 let preview = liveRows()
                 if cancel { grip.cancelOperation(nil) }
@@ -862,7 +957,7 @@ import SwiftUI
         try verifyEdgeColumn(onLeft: false)
         verifyStackPositions()
         precondition(model.errorMessage == nil)
-        print("PASS: legacy rows, safe drops, navigation, card views, masonry, expansion, new groups, card dragging, resizing, edge splits and merges")
+        print("PASS: legacy rows, safe drops, navigation, card views, masonry, inner scrolling, new groups, card dragging, resizing, edge splits and merges")
     }
 
     private static func verifyStackPositions() {

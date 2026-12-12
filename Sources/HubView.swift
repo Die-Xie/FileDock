@@ -327,7 +327,9 @@ struct HubView: View {
     }
 
     @ViewBuilder private var fileBrowser: some View {
-        browserBar
+        browserBar.overlay {
+            if model.stagingCardsActive { HubStagingDissolveHint(target: stagingSurface.dissolve) }
+        }
         Divider().opacity(0.45)
         if let message = model.directoryLoadMessage {
             HStack(spacing: 10) {

@@ -91,7 +91,8 @@ private final class ClipboardGate: @unchecked Sendable {
         precondition(model.stagedURLs.count == 2 && [svg, folder].allSatisfy { model.stagingGroupID(for: $0) == group })
         model.pasteFiles(from: board, store: store, staging: .group(nil))
         try await idle(model)
-        precondition(model.stagedURLs.count == 2 && model.stagingGroups.first?.paths.isEmpty == true)
+        precondition(model.stagedURLs.count == 2 && model.stagingGroups.isEmpty)
+        let imageGroup = model.createStagingGroup(named: "Research")!
 
         // File URLs beat raster fallback data, even when the local file is SVG.
         let png = image(.png), tiff = image(.tiff)
@@ -112,11 +113,11 @@ private final class ClipboardGate: @unchecked Sendable {
         // Screenshot-style TIFF is materialized into a private persistent PNG.
         func screenshot() -> NSPasteboardItem { let item = NSPasteboardItem(); item.setData(tiff, forType: .tiff); return item }
         write([screenshot()], to: board); model.errorMessage = nil
-        model.selectWorkspace(stagingID); model.pasteFiles(from: board, store: store, staging: .group(group))
+        model.selectWorkspace(stagingID); model.pasteFiles(from: board, store: store, staging: .group(imageGroup))
         model.selectWorkspace(sourceTab.id)
         try await idle(model)
         let stagedImage = model.stagedURLs.first { $0.pathExtension == "png" }!
-        precondition(model.stagingGroupID(for: stagedImage) == group)
+        precondition(model.stagingGroupID(for: stagedImage) == imageGroup)
         let stagedPixels = try Data(contentsOf: stagedImage), normalized = try HubImageImport.pngData(from: tiff)
         precondition(stagedPixels == normalized)
         precondition(model.selectedWorkspaceID == sourceTab.id && model.errorMessage == nil)

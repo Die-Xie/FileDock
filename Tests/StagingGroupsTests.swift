@@ -9,6 +9,7 @@ import AppKit
         defer { try? fm.removeItem(at: root) }
         let files = ["A", "B", "C", "D"].map { root.appendingPathComponent($0 + ".txt").standardizedFileURL }
         for file in files { try Data(file.lastPathComponent.utf8).write(to: file) }
+        try await emptyCards(storage: root.appendingPathComponent("empty.json"), files: files)
         try await cardArrangement(storage: root.appendingPathComponent("arrangement.json"), files: files)
         try await columnPreferences(storage: root.appendingPathComponent("columns.json"), files: files)
         try await cardRows(storage: root.appendingPathComponent("rows.json"), files: files)
@@ -24,6 +25,7 @@ import AppKit
             precondition(model.createStagingGroup(named: name) == nil)
         }
         model.errorMessage = nil
+        model.settings.removeEmptyStagingGroups = false
         let first = model.createStagingGroup(named: " Drafts ", urls: [files[1], files[1]])!
         let second = model.createStagingGroup(named: "Final")!
         precondition(model.stagingGroups.map(\.name) == ["Drafts", "Final"])
@@ -107,6 +109,38 @@ import AppKit
         try importGuards(storage, model: reopened, moved: moved)
     }
 
+    @MainActor private static func emptyCards(storage: URL, files: [URL]) async throws {
+        let model = makeTestModel(storageURL: storage)
+        model.openStagingWorkspace()
+        precondition(model.settings.resolvedRemoveEmptyStagingGroups)
+        let a = model.createStagingGroup(named: "A", urls: Array(files.prefix(2)))!
+        let b = model.createStagingGroup(named: "B")!
+        let blank = model.createStagingGroup(named: "Blank")!
+        let slots: [HubStagingSlot] = [.init(id: nil, column: 0), .init(id: a, column: 1),
+                                      .init(id: b, column: 2), .init(id: blank, column: 2)]
+        var layout = HubStagingColumns(count: 3, widths: [2, 3, 4])
+        layout.setHeight(160, for: a)
+        precondition(model.arrangeStagingCards(slots, columns: layout))
+        precondition(model.stageFiles([files[0]], in: b) && model.stagingGroups.count == 3)
+        precondition(model.stageFiles([files[1]], in: b))
+        precondition(model.stagingGroups.map(\.id) == [b, blank])
+        precondition(model.stagingColumns == .init(count: 2, widths: [2, 4]))
+        try await step(model)
+        precondition(model.stagingSlots == slots && model.stagingColumns == layout)
+        precondition(model.stagingGroupID(for: files[1]) == a)
+        try await step(model, redo: true)
+        precondition(model.stagingGroups.map(\.id) == [b, blank])
+        model.clearStagedFiles()
+        precondition(model.stagingGroups.map(\.id) == [blank] && model.stagingSlots.first?.id == nil)
+        precondition(files.allSatisfy { FileManager.default.fileExists(atPath: $0.path) })
+        try await step(model)
+        model.settings.removeEmptyStagingGroups = false
+        model.clearStagedFiles()
+        let reopened = makeTestModel(storageURL: storage)
+        precondition(!reopened.settings.resolvedRemoveEmptyStagingGroups && reopened.stagingGroups.map(\.id) == [b, blank])
+        print("PASS: empty card cleanup, layout, undo/redo, retained blank cards and persisted opt-out")
+    }
+
     @MainActor private static func cardArrangement(storage: URL, files: [URL]) async throws {
         let model = makeTestModel(storageURL: storage)
         model.openStagingWorkspace()
@@ -141,6 +175,12 @@ import AppKit
         precondition(model.arrangeStagingCards(columnOnly))
         try await step(model)
         precondition(model.stagingSlots == custom, "Column-only moves have a distinct undo step")
+        let replacement = model.createStagingGroup(named: "Replacement", urls: [files[0]], at: 1, column: 0)!
+        precondition(model.stagingSlots.map(\.id) == [second, replacement, nil])
+        try await step(model)
+        precondition(model.stagingSlots == custom && model.stagingGroupID(for: files[0]) == first)
+        // Keep empty cards for the manual rearrangement scenario below.
+        model.settings.removeEmptyStagingGroups = false
         let preDropWrites = model.configurationWriteCount
         let captured = model.createStagingGroup(named: model.nextStagingGroupName!, urls: [files[0], files[3]], at: 1, column: 0)!
         var inserted = custom

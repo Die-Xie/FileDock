@@ -217,10 +217,54 @@ struct HubStagingPlacement {
 /// SwiftUI-only providers (promised files and web images) share the same
 /// measured frames as the native file router, without publishing scroll ticks.
 @MainActor final class HubStagingSurface: ObservableObject {
+    let dissolve = HubStagingDissolve()
+    @Published var resizingSlots: [HubStagingSlot]?
     @Published var preview: HubStagingColumns?
     @Published var edgePreview: HubStagingPlacement.EdgeInsertion?
     weak var handle: HubStagingCardDragBridge.HandleView?
     var placement: HubStagingPlacement? { handle?.placement }
+}
+
+/// The drop zone lives in the toolbar, outside the card layout and its
+/// scrolling edges. Keep its hit area fixed while the label animates.
+@MainActor final class HubStagingDissolve: ObservableObject {
+    enum State { case hidden, ready, targeted }
+    @Published private(set) var state: State = .hidden
+    static let height: CGFloat = 34
+    static let top: CGFloat = 5
+    static func width(_ available: CGFloat) -> CGFloat { max(0, min(212, available - 84)) }
+
+    func set(_ next: State) {
+        if state != next { state = next }
+    }
+}
+
+struct HubStagingDissolveHint: View {
+    @ObservedObject var target: HubStagingDissolve
+    @Environment(\.hubInterfaceMotion) private var motion
+
+    var body: some View {
+        GeometryReader { geometry in
+            let active = target.state == .targeted
+            let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+            Label(active ? L("松开解散，文件回到未分组") : L("拖到这里解散分组"),
+                  systemImage: "rectangle.stack.badge.minus")
+                .font(.system(size: 12, weight: .semibold))
+                .lineLimit(1).minimumScaleFactor(0.8)
+                .foregroundStyle(active ? Color.white : Color.primary)
+                .frame(width: HubStagingDissolve.width(geometry.size.width), height: HubStagingDissolve.height)
+                .background(active ? Color(red: 0.72, green: 0.31, blue: 0.06) : Color(nsColor: .windowBackgroundColor), in: shape)
+                .overlay(shape.strokeBorder(Color.orange.opacity(active ? 1 : 0.7),
+                    style: StrokeStyle(lineWidth: 1.2, dash: active ? [] : [4, 3])))
+                .opacity(target.state == .hidden ? 0 : 1)
+                .offset(y: target.state == .hidden ? -4 : 0)
+                .animation(motion.feedback, value: target.state)
+                .frame(maxWidth: .infinity)
+                .padding(.top, HubStagingDissolve.top)
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(target.state == .hidden)
+    }
 }
 
 @MainActor
@@ -283,7 +327,7 @@ struct HubStagingCardDragBridge: NSViewRepresentable {
                 placement.viewport.size != self.placement.viewport.size || model.stagingTransferInProgress || filtered {
                 cancel()
             }
-            if !motion.enabled || grid == nil || filtered || placement.viewport.size != self.placement.viewport.size ||
+            if !motion.enabled || filtered || placement.viewport.size != self.placement.viewport.size ||
                 placement.slots != self.placement.slots {
                 stopTransition()
             }
@@ -332,7 +376,7 @@ struct HubStagingCardDragBridge: NSViewRepresentable {
                   let slot = source(at: point), let model else { return }
             Self.active?.cancel()
             stopTransition()
-            if motion.enabled, model.activeFileView == .grid {
+            if motion.enabled {
                 scroll = boardScrollView(in: window?.contentView)
                 if let scroll { sourceGrid = captureBoard(scroll) }
             }
@@ -350,12 +394,22 @@ struct HubStagingCardDragBridge: NSViewRepresentable {
             updateEdgeScroll()
         }
 
+        func dissolveContains(_ point: CGPoint) -> Bool {
+            let width = HubStagingDissolve.width(bounds.width)
+            let rect = CGRect(x: bounds.midX - width / 2, y: -toolbarHeight + HubStagingDissolve.top,
+                              width: width, height: HubStagingDissolve.height)
+            return toolbarHeight >= HubStagingDissolve.height + HubStagingDissolve.top && rect.contains(point)
+        }
+
         private func update(at point: CGPoint) {
             guard let press else { return }
             let wasVisible = pointer.map { bounds.contains($0) } ?? false
             let oldMarker = target?.marker
             let oldEdge = edge
             pointer = point
+            if press.slot.id != nil {
+                surface?.dissolve.set(dissolveContains(point) ? .targeted : .ready)
+            }
             let next = placement.edge(at: point, above: toolbarHeight, current: edge)
             if next != edge {
                 edge = next
@@ -394,6 +448,11 @@ struct HubStagingCardDragBridge: NSViewRepresentable {
                   window === event.window, window?.attachedSheet == nil, NSApp.modalWindow == nil,
                   model.stagingSlots == placement.slots, model.stagingColumns == placement.preference else { return }
             let point = convert(event.locationInWindow, from: nil)
+            if let id = press.slot.id, surface?.dissolve.state == .targeted, dissolveContains(point) {
+                cancel()
+                model.removeStagingGroup(id)
+                return
+            }
             if let side = placement.edge(at: point, above: toolbarHeight, current: edge) {
                 // A quick release can reach the edge between AppKit drag events.
                 let preview = surface?.edgePreview.flatMap { $0.edge == side ? $0 : nil }
@@ -405,7 +464,7 @@ struct HubStagingCardDragBridge: NSViewRepresentable {
         }
 
         private func captureBoard(_ scroll: NSScrollView) -> HubStagingGridSnapshot? {
-            guard let grid, !scroll.bounds.isEmpty, let document = scroll.documentView else { return nil }
+            guard !scroll.bounds.isEmpty, let document = scroll.documentView else { return nil }
             // Capture an extra row on either side of the viewport. Otherwise
             // a tile crossing the window edge carries a half-drawn icon with it.
             let margin = min(bounds.height, (model?.stagingTileHeight ?? 96) + 44)
@@ -415,13 +474,13 @@ struct HubStagingCardDragBridge: NSViewRepresentable {
             document.cacheDisplay(in: area, to: rep)
             guard let image = rep.cgImage else { return nil }
             return HubStagingGridSnapshot(image: image, viewport: bounds, capture: scroll.convert(area, from: document),
-                                          cards: placement.cards, grid: grid)
+                                          cards: placement.cards, grid: grid ?? HubStagingGridFrames())
         }
 
         private func commit(_ slots: [HubStagingSlot], columns: HubStagingColumns?,
                             moving: HubStagingSlot, atEdge: Bool) {
             guard let model else { return }
-            guard motion.enabled, model.activeFileView == .grid, let scroll, let live = scroll.layer,
+            guard motion.enabled, let scroll, let live = scroll.layer,
                   let source = sourceGrid?.cards == placement.cards ? sourceGrid : captureBoard(scroll) else {
                 if model.arrangeStagingCards(slots, columns: columns), atEdge,
                    let scroller = scroll ?? boardScrollView(in: window?.contentView) {
@@ -433,7 +492,7 @@ struct HubStagingCardDragBridge: NSViewRepresentable {
             let marker = releaseMarker()
             defer { marker?.removeFromSuperlayer() }
 
-            // Reflow once. The visible grid's row count, disclosure, card heights
+            // Reflow once. The board's row count, disclosure, card heights
             // and scroll offset can all change even if just one card moves.
             var transaction = Transaction(animation: nil)
             transaction.disablesAnimations = true
@@ -460,7 +519,7 @@ struct HubStagingCardDragBridge: NSViewRepresentable {
                 }
             }
             var move = HubStagingGridMove(source: source, destination: destination,
-                                          duration: duration, files: model.visibleStagingBuckets)
+                                          duration: duration, files: grid == nil ? [:] : model.visibleStagingBuckets)
             let peers = CALayer()
             peers.frame = overlay.bounds
             overlay.addSublayer(peers)
@@ -535,6 +594,7 @@ struct HubStagingCardDragBridge: NSViewRepresentable {
         }
         func cancel() {
             guard press != nil else { return }
+            surface?.dissolve.set(.hidden)
             releasedAt = nil
             scrollTimer?.invalidate()
             scrollTimer = nil
