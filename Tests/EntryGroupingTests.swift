@@ -140,9 +140,11 @@ import SwiftUI
         virtual.sortKey = .name
         precondition(virtual.selectedWorkspace!.referencePaths == referencePaths && virtual.referenceManualOrder)
         precondition(virtual.stageFiles(files)); virtual.openStagingWorkspace()
-        let stagingPaths = virtual.selectedWorkspace!.referencePaths
-        virtual.reorderEntries([files[0]], before: files[1])
-        precondition(virtual.isStagingRoot && virtual.groupingActive && virtual.selectedWorkspace!.referencePaths == stagingPaths)
+        precondition(virtual.stagingCardsActive && !virtual.groupingActive)
+        for mode in HubViewMode.allCases {
+            virtual.activeFileView = mode
+            precondition(virtual.stagingCardsActive && !virtual.groupingActive && virtual.activeFileView == mode)
+        }
         _ = virtual.addRecentWorkspace()
         precondition(virtual.isRecentsRoot && !virtual.groupingActive, "Recents keeps its chronological system order")
         virtual.selectWorkspace(reference.id)

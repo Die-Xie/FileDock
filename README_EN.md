@@ -31,7 +31,7 @@ Drop folders between tabs or at either end to create workspaces. Pin Favorites, 
 
 ![Native FileDock Staging view with file references and batch copy or move controls](docs/assets/showcase/staging-en.webp)
 
-Gather files from several folders in **Staging**. Files, folders, and document packages can all be collected. Once you find the destination, drag them out or copy or move the batch there.
+Collect files from different folders in **Staging**. Drop files on empty space to create a new group or onto an existing card to add them to it. Drag a card by its header to reposition it, or drag it out of a stack to either edge to start a new column. Drag it back into another column and the empty column closes automatically. Originals stay in place until you choose to move them.
 
 **Local files are staged as references. Clearing the list does not delete the originals.** Paste files and images from the clipboard too; web images and temporary files supplied by apps are saved locally first. To send files to a nearby device, drop them onto **AirDrop**, then choose a recipient.
 

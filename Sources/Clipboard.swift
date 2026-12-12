@@ -34,7 +34,7 @@ struct HubClipboardContents: Sendable {
         return urls
     }
 
-    static func read(name: String, cancelled: @Sendable () -> Bool) throws -> Self {
+    static func read(name: String, cancelled: @Sendable () -> Bool, allowText: Bool = false) throws -> Self {
         precondition(!Thread.isMainThread)
         guard !cancelled() else { throw HubClipboardError.timedOut }
         var reference: Pasteboard?
@@ -61,6 +61,7 @@ struct HubClipboardContents: Sendable {
                 ?? [UTType.png.identifier, UTType.tiff.identifier, UTType.jpeg.identifier].first { types.contains($0) }
                 ?? types.first { UTType($0)?.conforms(to: .image) == true }
                 ?? types.first { UTType($0)?.conforms(to: .pdf) == true }
+                ?? (allowText ? [UTType.utf8PlainText.identifier, UTType.utf16PlainText.identifier].first { types.contains($0) } : nil)
             guard let type else { throw HubClipboardError.unsupported }
             guard !cancelled() else { throw HubClipboardError.timedOut }
             var rawData: CFData?
@@ -145,6 +146,12 @@ private final class HubClipboardReadCancellation: @unchecked Sendable {
     }
 }
 
+/// An explicit ungrouped card is different from a generic paste on the shelf,
+/// which leaves any existing memberships intact.
+enum HubStagingDestination {
+    case shelf, group(UUID?)
+}
+
 @MainActor extension HubModel {
     var canPasteFiles: Bool {
         guard let workspace = selectedWorkspace, workspace.mode != .recents,
@@ -153,17 +160,24 @@ private final class HubClipboardReadCancellation: @unchecked Sendable {
     }
 
     func pasteFiles(copy: Bool = true, from pasteboard: NSPasteboard = .general,
-                    store: HubStagingImportStore = .init()) {
+                    store: HubStagingImportStore = .init(), staging: HubStagingDestination = .shelf) {
         guard canPasteFiles else { errorMessage = L("请在文件夹、收藏或暂存区中粘贴。"); return }
         guard fileOperationsInProgress < 3 else { errorMessage = L("已有文件操作正在进行，请稍后重试。"); return }
         let workspaceID = selectedWorkspaceID, directory = currentURL
+        func deliver(_ model: HubModel, _ urls: [URL], copy: Bool) -> Bool {
+            if case .group(let id) = staging {
+                guard directory == nil, let workspaceID, model.stagingWorkspace?.id == workspaceID else { return false }
+                return model.stageFiles(urls, in: id)
+            }
+            return model.acceptFileDrop(urls, workspaceID: workspaceID, directory: directory, copy: copy)
+        }
         let accepted = HubClipboardReader.receive(from: pasteboard) { [weak self] result in
             guard let self else { return }
             switch result {
             case .failure(let error): self.errorMessage = error.localizedDescription
             case .success(let contents):
                 if let urls = contents.fileURLs {
-                    if !self.acceptFileDrop(urls, workspaceID: workspaceID, directory: directory, copy: copy) {
+                    if !deliver(self, urls, copy: copy) {
                         self.errorMessage = L("粘贴目标已不可用，或正在进行其他文件操作。")
                     }
                     return
@@ -182,7 +196,7 @@ private final class HubClipboardReadCancellation: @unchecked Sendable {
                 }
                 let accepted = HubStagingDropReceiver.receive(providers, store: store) { [weak self] urls, failures in
                     guard let self else { return }
-                    if !urls.isEmpty, !self.acceptFileDrop(urls, workspaceID: workspaceID, directory: directory, copy: true) {
+                    if !urls.isEmpty, !deliver(self, urls, copy: true) {
                         self.errorMessage = L("粘贴目标已不可用。剪贴板图片已保留在本机暂存目录。")
                     } else if !failures.isEmpty { self.errorMessage = failures.joined(separator: "\n") }
                 }

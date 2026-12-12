@@ -146,7 +146,12 @@ import Foundation
 
         let timedTask = reopened.create(title: "Keep history after feedback", tag: nil, deadline: nil)!
         reopened.toggleCompletion(timedTask)
-        try await Task.sleep(nanoseconds: 8_200_000_000)
+        // Wait for the feedback task itself, allowing scheduler jitter on busy builds.
+        precondition(reopened.undoTitle != nil && reopened.canUndo)
+        let timeout = ContinuousClock.now.advanced(by: .seconds(12))
+        while reopened.undoTitle != nil && ContinuousClock.now < timeout {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
         precondition(reopened.undoTitle == nil && reopened.canUndo, "Expiring a feedback message must not discard undo history")
         precondition(reopened.undoLastChange() && reopened.task(timedTask)?.completedAt == nil)
         precondition(reopened.redoLastChange() && reopened.task(timedTask)?.completedAt != nil)

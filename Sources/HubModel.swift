@@ -99,6 +99,7 @@ struct HubSettings: Codable, Equatable {
     var clickWakeWhenSuppressed: Bool? = false
     var stagingWorkspaceID: UUID? = nil
     var stagingEnabled: Bool? = true
+    var stagingViewMode: HubViewMode? = nil
     var todoShortcutEnabled: Bool? = nil
     var resolvedTodoShortcutEnabled: Bool { todoShortcutEnabled ?? false }
     var airDropEnabled: Bool? = true
@@ -194,6 +195,76 @@ struct HubSettings: Codable, Equatable {
     }
 }
 
+struct HubStagingColumns: Codable, Equatable {
+    var count: Int? = nil
+    // A responsive board can temporarily have fewer columns than the saved
+    // split. Keep the weights intact until that many columns fit again.
+    var widths: [Double] = []
+    // An edge split fixes the new count. Folding those columns back should
+    // restore automatic sizing if that was how the board started.
+    var automaticBaseCount: Int? = nil
+
+    func removingColumn(at index: Int, visibleCount: Int) -> Self {
+        var result = self
+        let remaining = visibleCount - 1
+        result.count = remaining
+        if automaticBaseCount == remaining {
+            result.count = nil
+            result.automaticBaseCount = nil
+        }
+        if remaining > 1, widths.count == visibleCount {
+            result.widths.remove(at: index)
+        } else {
+            result.widths = []
+        }
+        return result
+    }
+
+    fileprivate var isValid: Bool {
+        (count.map { (1...6).contains($0) } ?? true) &&
+        (automaticBaseCount.map { $0 >= 1 && $0 < (count ?? 0) } ?? true) &&
+        (widths.isEmpty || (2...6).contains(widths.count)) &&
+        widths.allSatisfy { $0.isFinite && $0 > 0 }
+    }
+}
+
+struct HubStagingSlot: Codable, Equatable {
+    var id: UUID?
+    var column: Int? = nil
+
+    fileprivate static func automatic(_ groups: [HubStagingGroup]) -> [Self] {
+        [Self(id: nil)] + groups.map { Self(id: $0.id) }
+    }
+
+    fileprivate static func valid(_ slots: [Self], for groups: [HubStagingGroup]) -> Bool {
+        slots.count == groups.count + 1 && Set(slots.map(\.id)) == Set(groups.map { Optional($0.id) } + [nil]) &&
+            slots.allSatisfy { ($0.column ?? 0) >= 0 }
+    }
+}
+
+struct HubStagingGroup: Identifiable, Codable, Equatable {
+    var id = UUID()
+    var name: String
+    var paths: [String] = []
+    var color: Int? = nil
+    var paletteIndex: Int? = nil
+
+    fileprivate static func validName(_ name: String) -> Bool {
+        !name.isEmpty && name.count <= 80 && name.rangeOfCharacter(from: .controlCharacters) == nil &&
+            name == name.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    fileprivate static func reservedName(_ name: String) -> Bool {
+        name == "未分组" || name.caseInsensitiveCompare("Ungrouped") == .orderedSame
+    }
+
+    fileprivate var nameKey: String { name.folding(options: .caseInsensitive, locale: nil) }
+
+    fileprivate var historyBytes: Int {
+        paths.reduce(name.utf8.count + 64) { $0 + $1.utf8.count + 32 }
+    }
+}
+
 struct Workspace: Identifiable, Codable, Equatable {
     var id = UUID()
     var name: String
@@ -203,10 +274,71 @@ struct Workspace: Identifiable, Codable, Equatable {
     var mode: WorkspaceMode = .folder
     var rootPath: String? = nil
     var referencePaths: [String] = []
+    // Only the staging workspace has cards. Membership never grants access
+    // to a file: referencePaths remains the sole source of staged files.
+    var stagingGroups: [HubStagingGroup]? = nil
+    var stagingSlots: [HubStagingSlot]? = nil
+    var stagingColumns: HubStagingColumns? = nil
     // Canonical directory path -> child names; aliases such as /var and
     // /private/var share an order, while symlink entries keep distinct names.
     var directoryOrders: [String: [String]]? = nil
     var rootURL: URL? { rootPath.map { URL(fileURLWithPath: $0, isDirectory: true) } }
+
+    // Keep the named groups in display order for menus as well as the board.
+    // The default arrangement needs no extra data in legacy configurations.
+    fileprivate mutating func arrangeCards(_ slots: [HubStagingSlot]) {
+        let groups = Dictionary(uniqueKeysWithValues: (stagingGroups ?? []).map { ($0.id, $0) })
+        let ordered = slots.compactMap { $0.id.flatMap { groups[$0] } }
+        stagingGroups = ordered.isEmpty ? nil : ordered
+        stagingSlots = slots == HubStagingSlot.automatic(ordered) ? nil : slots
+    }
+
+    // Work from the complete saved board, never from filtered or clipped rows.
+    // A single remaining card should also be free to split again on the next add.
+    fileprivate mutating func compactStagingColumns(afterRemoving removed: HubStagingSlot? = nil) {
+        guard stagingGroups?.isEmpty == false else {
+            stagingSlots = nil
+            stagingColumns = nil
+            return
+        }
+        let total = (stagingGroups?.count ?? 0) + 1
+        var columns = stagingColumns ?? .init()
+        let pins = stagingSlots?.compactMap(\.column) ?? []
+        let largest = max(pins.max() ?? 0, removed?.column ?? 0)
+        guard largest < 6 else { return }
+        let count = columns.count ?? max(columns.widths.count, largest + 1)
+        guard count > 1, largest < count else { return }
+        let occupied = Set(pins)
+        let automatic = total - pins.count
+        // Floating cards fill unpinned tracks. Preserve their room and the
+        // relative order of all pinned tracks, even with an empty middle track.
+        var vacancies = (0..<count).filter { !occupied.contains($0) }
+        if let source = removed?.column, let i = vacancies.firstIndex(of: source) {
+            vacancies.append(vacancies.remove(at: i))
+        }
+        let unused = vacancies.dropFirst(automatic).sorted(by: >)
+        guard !unused.isEmpty else { return }
+        var slots = stagingSlots ?? []
+        var remaining = count
+        for empty in unused {
+            for i in slots.indices {
+                if let col = slots[i].column, col > empty { slots[i].column = col - 1 }
+            }
+            columns = columns.removingColumn(at: empty, visibleCount: remaining)
+            remaining -= 1
+        }
+        if !slots.isEmpty { stagingSlots = slots }
+        stagingColumns = columns == .init() ? nil : columns
+    }
+
+    fileprivate mutating func reconcileStagingGroups(remap: (String) -> String = { $0 }) {
+        guard var groups = stagingGroups else { return }
+        var available = Set(referencePaths)
+        for index in groups.indices {
+            groups[index].paths = groups[index].paths.compactMap { available.remove(remap($0)) }
+        }
+        stagingGroups = groups.isEmpty ? nil : groups
+    }
 }
 
 struct HubPathComponent: Identifiable, Equatable {
@@ -515,6 +647,28 @@ private struct HubDropReferenceUndo {
     let workspaceID: UUID
     let prior: [String]
     let expected: [String]
+    var priorGroups: [HubStagingGroup]? = nil
+    var expectedGroups: [HubStagingGroup]? = nil
+    var priorSlots: [HubStagingSlot]? = nil
+    var expectedSlots: [HubStagingSlot]? = nil
+
+    var inverse: Self {
+        Self(workspaceID: workspaceID, prior: expected, expected: prior, priorGroups: expectedGroups, expectedGroups: priorGroups,
+             priorSlots: expectedSlots, expectedSlots: priorSlots)
+    }
+    var historyBytes: Int {
+        let layout = ((priorSlots?.count ?? 0) + (expectedSlots?.count ?? 0)) * MemoryLayout<HubStagingSlot>.stride
+        let paths = (prior + expected).reduce(layout) { $0 + $1.utf8.count + 32 }
+        return ((priorGroups ?? []) + (expectedGroups ?? [])).reduce(paths) { $0 + $1.historyBytes }
+    }
+    func matches(_ workspace: Workspace) -> Bool {
+        workspace.referencePaths == expected && workspace.stagingGroups == expectedGroups && workspace.stagingSlots == expectedSlots
+    }
+    func restore(in workspace: inout Workspace) {
+        workspace.referencePaths = prior
+        workspace.stagingGroups = priorGroups
+        workspace.stagingSlots = priorSlots
+    }
 }
 private struct HubDropDirectoryOrderUndo {
     let workspaceID: UUID
@@ -555,12 +709,18 @@ private struct HubFileModelUndoSnapshot {
 private enum HubFileModelUndoChange {
     case references(HubDropReferenceUndo)
     case order(HubDropDirectoryOrderUndo)
+    case stagingColumns(workspaceID: UUID, prior: HubStagingColumns?, expected: HubStagingColumns?)
     case manualOrder(prior: Bool, expected: Bool)
 }
 
 @MainActor final class HubModel: ObservableObject {
     @Published var shortcutRegistrationErrors: [String: String] = [:]
-    @Published var workspaces: [Workspace] = [] { didSet { invalidateEntryOrder(); cachedStagedURLs = nil; persistIfReady() } }
+    @Published var workspaces: [Workspace] = [] { didSet {
+        invalidateEntryOrder()
+        cachedStagedURLs = nil
+        cachedStagingMembership = nil
+        persistIfReady()
+    } }
     @Published var selectedWorkspaceID: UUID? { didSet {
         guard selectedWorkspaceID != oldValue else { return }
         navigationGeneration &+= 1; contentNeedsCommit = true
@@ -595,7 +755,11 @@ private enum HubFileModelUndoChange {
             cachedVisibleEntries = nil; cachedVisibleGroups = nil
         }
         if !settings.resolvedColorLabelFilterEnabled { setColorLabelFilter(nil) }
-        if settings.stagingWorkspaceID != oldValue.stagingWorkspaceID || settings.favoriteWorkspaceID != oldValue.favoriteWorkspaceID { cachedStagedURLs = nil }
+        if settings.stagingWorkspaceID != oldValue.stagingWorkspaceID || settings.favoriteWorkspaceID != oldValue.favoriteWorkspaceID {
+            cachedStagedURLs = nil
+            cachedStagingMembership = nil
+            invalidateEntryOrder()
+        }
         persistIfReady()
     } }
     @Published var pinned = false
@@ -730,8 +894,10 @@ private enum HubFileModelUndoChange {
     }
     private var canonicalDirectoryPath: String? { didSet { if oldValue != canonicalDirectoryPath { invalidateEntryOrder() } } }
     private var cachedStagedURLs: [URL]?
+    private var cachedStagingMembership: [String: UUID]?
     private var cachedOrderedEntries: [FileEntry]?
-    private var cachedVisibleEntries: (search: String, label: HubFinderLabel?, type: String?, entries: [FileEntry])?
+    private var cachedVisibleEntries: (search: String, label: HubFinderLabel?, type: String?, entries: [FileEntry],
+                                       stagingBuckets: [UUID?: [FileEntry]]?)?
     private var cachedAvailableFileTypes: [HubFileTypeOption]?
     private(set) var fileTypeCalculationCount = 0
     private var cachedVisibleGroups: [HubEntryGroup]?
@@ -858,6 +1024,30 @@ private enum HubFileModelUndoChange {
     }
     var isStagingWorkspace: Bool { stagingWorkspace?.id == selectedWorkspaceID && selectedWorkspaceID != nil }
     var isStagingRoot: Bool { isStagingWorkspace && currentURL == nil }
+    var stagingCardsActive: Bool { isStagingRoot }
+    var activeFileView: HubViewMode {
+        get { stagingCardsActive ? (settings.stagingViewMode ?? .list) : viewMode }
+        set {
+            guard newValue != activeFileView else { return }
+            if stagingCardsActive { settings.stagingViewMode = newValue }
+            else { viewMode = newValue }
+        }
+    }
+    var stagingGroups: [HubStagingGroup] { stagingWorkspace?.stagingGroups ?? [] }
+    var stagingSlots: [HubStagingSlot] { stagingWorkspace?.stagingSlots ?? HubStagingSlot.automatic(stagingGroups) }
+    var stagingColumns: HubStagingColumns { stagingWorkspace?.stagingColumns ?? .init() }
+
+    func stagingGroupID(for url: URL) -> UUID? {
+        guard url.isFileURL else { return nil }
+        if cachedStagingMembership == nil {
+            var index: [String: UUID] = [:]
+            for group in stagingGroups {
+                for path in group.paths { index[path] = group.id }
+            }
+            cachedStagingMembership = index
+        }
+        return cachedStagingMembership?[url.standardizedFileURL.path]
+    }
     var isTodoWorkspace: Bool { selectedWorkspaceID == HubShortcutItem.todo.dragID }
     var todoStorageURL: URL {
         configurationURL.deletingPathExtension().appendingPathExtension("todos.json")
@@ -963,7 +1153,21 @@ private enum HubFileModelUndoChange {
                 (search.isEmpty || $0.name.localizedStandardContains(search))
         }
         let result: [FileEntry]
-        if groupingActive {
+        var stagingBuckets: [UUID?: [FileEntry]]?
+        if stagingCardsActive {
+            cachedVisibleGroups = nil
+            cachedVisibleGroupIndices = [:]
+            let groups = stagingGroups
+            if groups.isEmpty {
+                stagingBuckets = [nil: filtered]
+                result = filtered
+            } else {
+                var buckets = Dictionary(grouping: filtered) { stagingGroupID(for: $0.url) }
+                if buckets[nil] == nil { buckets[nil] = [] }
+                stagingBuckets = buckets
+                result = stagingSlots.flatMap { buckets[$0.id] ?? [] }
+            }
+        } else if groupingActive {
             entryGroupingCalculationCount += 1
             let groups = HubEntryGrouping.groups(filtered, by: sortKey, ascending: ascending,
                                                   foldersFirst: settings.resolvedFoldersFirst, locale: settings.resolvedLanguage.locale)
@@ -974,8 +1178,13 @@ private enum HubFileModelUndoChange {
             }
             result = groups.flatMap(\.entries)
         } else { cachedVisibleGroups = nil; cachedVisibleGroupIndices = [:]; result = filtered }
-        cachedVisibleEntries = (search, colorLabelFilter, fileTypeFilter, result)
+        cachedVisibleEntries = (search, colorLabelFilter, fileTypeFilter, result, stagingBuckets)
         return result
+    }
+
+    var visibleStagingBuckets: [UUID?: [FileEntry]] {
+        _ = visibleEntries
+        return cachedVisibleEntries?.stagingBuckets ?? [:]
     }
 
     /// Based only on the already loaded panel snapshot. Other filters never
@@ -998,7 +1207,7 @@ private enum HubFileModelUndoChange {
         return result
     }
 
-    var groupingActive: Bool { settings.resolvedGroupsEnabled && !isRecentsRoot }
+    var groupingActive: Bool { settings.resolvedGroupsEnabled && !isRecentsRoot && !stagingCardsActive }
     var visibleGroups: [HubEntryGroup] {
         _ = visibleEntries
         return cachedVisibleGroups ?? []
@@ -1354,18 +1563,177 @@ private enum HubFileModelUndoChange {
         if !enabled && wasSelected { selectFallbackWorkspace() }
     }
 
+    private static let stagingGroupLimit = 200
+
+    var nextStagingGroupName: String? {
+        let groups = stagingGroups
+        guard groups.count < Self.stagingGroupLimit else { return nil }
+        let names = Set(groups.map(\.nameKey))
+        let base = L("新分组")
+        for number in 1...(groups.count + 1) {
+            let name = number == 1 ? base : "\(base) \(number)"
+            if !names.contains(name.folding(options: .caseInsensitive, locale: nil)) { return name }
+        }
+        return nil
+    }
+
+    @discardableResult
+    func arrangeStagingCards(_ slots: [HubStagingSlot], columns: HubStagingColumns? = nil) -> Bool {
+        guard settings.resolvedStagingEnabled, !stagingTransferInProgress, !dropUndoInProgress,
+              let workspace = stagingWorkspace, let index = workspaces.firstIndex(where: { $0.id == workspace.id }),
+              columns?.isValid != false, HubStagingSlot.valid(slots, for: workspace.stagingGroups ?? []) else { return false }
+        // An edge drop can add a column and move a card in the same gesture.
+        // Publish the complete board once, with a single history entry.
+        var updated = workspace
+        if let columns { updated.stagingColumns = columns == HubStagingColumns() ? nil : columns }
+        if slots != stagingSlots { updated.arrangeCards(slots) }
+        guard updated != workspace else { return true }
+        let undo = fileModelUndoSnapshot()
+        workspaces[index] = updated
+        rememberFileOperationUndo(from: undo)
+        return true
+    }
+
+    func resetStagingArrangement() {
+        arrangeStagingCards(HubStagingSlot.automatic(stagingGroups))
+    }
+
+    @discardableResult
+    func setStagingColumns(_ columns: HubStagingColumns, redistribute: Bool = false) -> Bool {
+        guard columns.isValid, settings.resolvedStagingEnabled, !stagingTransferInProgress, !dropUndoInProgress else { return false }
+        guard columns != stagingColumns else { return true }
+        beginPersistenceTransaction()
+        defer { endPersistenceTransaction() }
+        guard let workspace = ensureStagingWorkspace(),
+              let index = workspaces.firstIndex(where: { $0.id == workspace.id }) else { return false }
+        let undo = fileModelUndoSnapshot()
+        var updated = workspace
+        updated.stagingColumns = columns == HubStagingColumns() ? nil : columns
+        // When the column count changes, release only the column preferences.
+        // In particular, the ungrouped card keeps its place in the order.
+        if redistribute, columns.count != workspace.stagingColumns?.count, let slots = workspace.stagingSlots {
+            updated.arrangeCards(slots.map { HubStagingSlot(id: $0.id) })
+        }
+        workspaces[index] = updated
+        rememberFileOperationUndo(from: undo)
+        return true
+    }
+
+    func stagingGroupNameIssue(_ input: String, excluding id: UUID? = nil) -> String? {
+        if id == nil && stagingGroups.count >= Self.stagingGroupLimit {
+            return L("暂存区最多可创建 200 个分组。")
+        }
+        let name = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard HubStagingGroup.validName(name) else {
+            return L("请输入 1 至 80 个字符的分组名称。")
+        }
+        let key = name.folding(options: .caseInsensitive, locale: nil)
+        guard !HubStagingGroup.reservedName(name),
+              !stagingGroups.contains(where: { $0.id != id && $0.nameKey == key }) else {
+            return L("已有同名分组，请换个名称。")
+        }
+        return nil
+    }
+
+    @discardableResult
+    func createStagingGroup(named name: String, urls: [URL] = [], at index: Int? = nil,
+                            column: Int? = nil, arrangedSlots: [HubStagingSlot]? = nil) -> UUID? {
+        if let issue = stagingGroupNameIssue(name) { errorMessage = issue; return nil }
+        var slots = arrangedSlots ?? stagingSlots
+        if arrangedSlots != nil {
+            guard slots.map(\.id) == stagingSlots.map(\.id), HubStagingSlot.valid(slots, for: stagingGroups) else { return nil }
+        }
+        let insertion = index ?? slots.count
+        guard (0...slots.count).contains(insertion), (column ?? 0) >= 0 else { return nil }
+        let group = HubStagingGroup(name: name.trimmingCharacters(in: .whitespacesAndNewlines), paletteIndex: stagingGroups.count)
+        slots.insert(HubStagingSlot(id: group.id, column: column), at: insertion)
+        return stageFiles(urls, refreshing: true, placement: .create(group, slots)) ? group.id : nil
+    }
+
+    @discardableResult
+    func renameStagingGroup(_ id: UUID, to name: String) -> Bool {
+        if let issue = stagingGroupNameIssue(name, excluding: id) { errorMessage = issue; return false }
+        return editStagingGroup(id) { groups, index in groups[index].name = name.trimmingCharacters(in: .whitespacesAndNewlines) }
+    }
+
+    func removeStagingGroup(_ id: UUID) {
+        editStagingGroup(id) { groups, index in groups.remove(at: index) }
+    }
+
+    func setStagingGroupColor(_ id: UUID, color: Int?) {
+        guard color.map({ (1...7).contains($0) }) ?? true else { return }
+        editStagingGroup(id) { groups, index in groups[index].color = color }
+    }
+
+    func moveStagingGroup(_ id: UUID, by offset: Int) {
+        var slots = stagingSlots
+        let named = slots.indices.filter { slots[$0].id != nil }
+        guard let source = named.firstIndex(where: { slots[$0].id == id }),
+              offset >= -source, offset < named.count - source, offset != 0 else { return }
+        var ids = slots.compactMap(\.id)
+        ids.remove(at: source)
+        ids.insert(id, at: source + offset)
+        for (index, groupID) in zip(named, ids) { slots[index].id = groupID }
+        arrangeStagingCards(slots)
+    }
+
+    @discardableResult
+    private func editStagingGroup(_ id: UUID, change: (inout [HubStagingGroup], Int) -> Void) -> Bool {
+        guard settings.resolvedStagingEnabled, !stagingTransferInProgress, !dropUndoInProgress,
+              let workspace = stagingWorkspace, let index = workspaces.firstIndex(where: { $0.id == workspace.id }),
+              var groups = workspace.stagingGroups, let position = groups.firstIndex(where: { $0.id == id }) else { return false }
+        change(&groups, position)
+        guard groups != workspace.stagingGroups else { return true }
+        let undo = fileModelUndoSnapshot()
+        var updated = workspace
+        updated.stagingGroups = groups.isEmpty ? nil : groups
+        if !groups.contains(where: { $0.id == id }) {
+            let slots = workspace.stagingSlots
+            if let slots { updated.arrangeCards(slots.filter { $0.id != id }) }
+            updated.compactStagingColumns(afterRemoving: slots?.first { $0.id == id })
+        }
+        workspaces[index] = updated
+        rememberFileOperationUndo(from: undo)
+        return true
+    }
+
+    /// A generic drop preserves membership. Only an explicit card target can
+    /// take an existing item out of its group, including the ungrouped card.
+    private enum StagingPlacement {
+        case preserve, assign(UUID?), create(HubStagingGroup, [HubStagingSlot])
+    }
+
+    @discardableResult
+    func stageFiles(_ urls: [URL], in groupID: UUID?) -> Bool {
+        stageFiles(urls, refreshing: true, placement: .assign(groupID))
+    }
+
     /// Staging only records paths/bookmarks. It never relocates or copies source data.
     @discardableResult
     func stageFiles(_ urls: [URL]) -> Bool {
         stageFiles(urls, refreshing: true)
     }
 
-    private func stageFiles(_ urls: [URL], refreshing: Bool, recordUndo: Bool = true) -> Bool {
+    private func stageFiles(_ urls: [URL], refreshing: Bool, recordUndo: Bool = true,
+                            placement: StagingPlacement = .preserve) -> Bool {
         beginPersistenceTransaction()
         defer { endPersistenceTransaction() }
         guard settings.resolvedStagingEnabled, !stagingTransferInProgress, !dropUndoInProgress else { return false }
         let files = urls.filter(\.isFileURL).map(\.standardizedFileURL)
-        guard !files.isEmpty else { return false }
+        var groups = stagingGroups
+        let targetID: UUID?
+        switch placement {
+        case .create(let group, _):
+            guard urls.isEmpty || !files.isEmpty else { return false }
+            groups.append(group)
+            targetID = group.id
+        case .assign(let id):
+            guard !files.isEmpty, id == nil || groups.contains(where: { $0.id == id }) else { return false }
+            targetID = id
+        case .preserve:
+            guard !files.isEmpty else { return false }
+            targetID = nil
+        }
         let paths = uniquePaths(stagedURLs.map(\.path) + files.map(\.path))
         guard canStoreReferences(paths), let workspace = ensureStagingWorkspace(),
               let index = workspaces.firstIndex(where: { $0.id == workspace.id }) else { return false }
@@ -1373,10 +1741,31 @@ private enum HubFileModelUndoChange {
         // first addition clears those references, not the hidden workspace.
         let undo = recordUndo ? fileModelUndoSnapshot() : nil
         let selection = dropSelection(workspaceID: workspace.id, directory: nil, urls: files)
-        files.forEach(remember)
-        workspaces[index].referencePaths = paths
+        var updated = workspace
+        updated.referencePaths = paths
+        if case .preserve = placement {
+            files.forEach(remember)
+        } else {
+            let incoming = Set(files.map(\.path))
+            for i in groups.indices {
+                if groups[i].id == targetID {
+                    let existing = Set(groups[i].paths)
+                    groups[i].paths += paths.filter { incoming.contains($0) && !existing.contains($0) }
+                } else {
+                    groups[i].paths.removeAll(where: incoming.contains)
+                }
+            }
+            updated.stagingGroups = groups.isEmpty ? nil : groups
+            if case .create(_, let slots) = placement { updated.arrangeCards(slots) }
+            let known = Set(workspace.referencePaths)
+            for file in files where !known.contains(file.path) { remember(file) }
+        }
+        if updated != workspace { workspaces[index] = updated }
         if let undo { rememberFileOperationUndo(from: undo) }
-        if isStagingRoot && refreshing { refresh(selectingDrop: selection) }
+        if isStagingRoot && refreshing && !files.isEmpty {
+            if paths != workspace.referencePaths { refresh(selectingDrop: selection) }
+            else if case .preserve = placement { refresh(selectingDrop: selection) }
+        }
         return true
     }
 
@@ -1391,7 +1780,10 @@ private enum HubFileModelUndoChange {
         guard let id = stagingWorkspace?.id, let index = workspaces.firstIndex(where: { $0.id == id }) else { return }
         beginPersistenceTransaction(); defer { endPersistenceTransaction() }
         let undo = recordUndo ? fileModelUndoSnapshot() : nil
-        workspaces[index].referencePaths.removeAll { paths.contains(URL(fileURLWithPath: $0).standardizedFileURL.path) }
+        var updated = workspaces[index]
+        updated.referencePaths.removeAll { paths.contains(URL(fileURLWithPath: $0).standardizedFileURL.path) }
+        updated.reconcileStagingGroups()
+        workspaces[index] = updated
         if let undo { rememberFileOperationUndo(from: undo) }
         if isStagingRoot { refresh() }
     }
@@ -1482,6 +1874,7 @@ private enum HubFileModelUndoChange {
         let newPath = HubFileOperations.canonical(destination).path
         for index in updated.indices {
             updated[index].referencePaths = uniquePaths(updated[index].referencePaths.map(relocated))
+            updated[index].reconcileStagingGroups(remap: relocated)
             if let root = updated[index].rootPath { updated[index].rootPath = relocated(root) }
             if let orders = updated[index].directoryOrders {
                 let moves: (String) -> Bool = { $0 == oldPath || (includingChildren && $0.hasPrefix(oldPath + "/")) }
@@ -1554,6 +1947,7 @@ private enum HubFileModelUndoChange {
         updated.name = workspace.name.trimmingCharacters(in: .whitespacesAndNewlines)
         if updated.name.isEmpty && updated.symbol.isEmpty && updated.customIconPath == nil { errorMessage = L("请至少保留工作区名称或图标。"); return }
         updated.referencePaths = uniquePaths(updated.referencePaths)
+        updated.reconcileStagingGroups()
         guard canStoreReferences(updated.referencePaths) else { return }
         // Capture a legacy name-based favorite only after admission succeeds.
         bindFavoriteWorkspaceIfNeeded()
@@ -1681,6 +2075,46 @@ private enum HubFileModelUndoChange {
         rememberFileOperationUndo(from: undo)
         selectedIDs.subtract(urls)
         refresh()
+    }
+
+    /// Change only the slots occupied by visible members of this card.
+    /// Hidden rows, other groups and references still loading retain their places.
+    @discardableResult
+    func reorderStagingRows(_ urls: [URL], in group: UUID?, before target: URL?) -> Bool {
+        guard stagingCardsActive, !stagingTransferInProgress, !dropUndoInProgress,
+              let index = workspaces.firstIndex(where: { $0.id == selectedWorkspaceID }),
+              let rows = visibleStagingBuckets[group], !urls.isEmpty else { return false }
+        let paths = rows.map { $0.url.standardizedFileURL.path }
+        let visible = Set(paths)
+        let moving = Set(urls.map { $0.standardizedFileURL.path })
+        guard moving.count == urls.count, moving.isSubset(of: visible) else { return false }
+        var reordered = paths.filter { !moving.contains($0) }
+        let insertion: Int
+        if let target {
+            guard let i = reordered.firstIndex(of: target.standardizedFileURL.path) else { return false }
+            insertion = i
+        } else { insertion = reordered.count }
+        reordered.insert(contentsOf: paths.filter(moving.contains), at: insertion)
+        guard reordered != paths else { return true }
+        var all = workspaces[index].referencePaths
+        if !referenceManualOrder {
+            let loaded = orderedEntries.map { $0.url.standardizedFileURL.path }
+            let known = Set(loaded)
+            guard known.isSubset(of: Set(all)), known.count == loaded.count else { return false }
+            all = loaded + all.filter { !known.contains($0) }
+        }
+        let indices = all.indices.filter { visible.contains(all[$0]) }
+        guard indices.count == reordered.count else { return false }
+        for (i, path) in zip(indices, reordered) { all[i] = path }
+        let undo = fileModelUndoSnapshot()
+        let selection = dropSelection(workspaceID: selectedWorkspaceID, directory: nil, urls: urls)
+        beginPersistenceTransaction()
+        defer { endPersistenceTransaction() }
+        workspaces[index].referencePaths = all
+        referenceManualOrder = true
+        rememberFileOperationUndo(from: undo)
+        refresh(selectingDrop: selection)
+        return true
     }
 
     func reorderReference(_ url: URL, before target: URL) {
@@ -2185,8 +2619,13 @@ private enum HubFileModelUndoChange {
         let current = Dictionary(workspaces.map { ($0.id, $0) }, uniquingKeysWith: { _, new in new })
         for old in before.workspaces {
             guard let fresh = current[old.id] else { continue }
-            if old.referencePaths != fresh.referencePaths {
-                changes.append(.references(.init(workspaceID: old.id, prior: old.referencePaths, expected: fresh.referencePaths)))
+            if old.stagingColumns != fresh.stagingColumns {
+                changes.append(.stagingColumns(workspaceID: old.id, prior: old.stagingColumns, expected: fresh.stagingColumns))
+            }
+            if old.referencePaths != fresh.referencePaths || old.stagingGroups != fresh.stagingGroups || old.stagingSlots != fresh.stagingSlots {
+                changes.append(.references(.init(workspaceID: old.id, prior: old.referencePaths, expected: fresh.referencePaths,
+                                                priorGroups: old.stagingGroups, expectedGroups: fresh.stagingGroups,
+                                                priorSlots: old.stagingSlots, expectedSlots: fresh.stagingSlots)))
             }
             for path in Set((old.directoryOrders ?? [:]).keys).union((fresh.directoryOrders ?? [:]).keys) {
                 let prior = old.directoryOrders?[path], expected = fresh.directoryOrders?[path]
@@ -2217,16 +2656,21 @@ private enum HubFileModelUndoChange {
             var total = (group.fileRecords + group.completedInverse).reduce(0) { $0 + $1.estimatedBytes }
             if let workspace = group.workspace {
                 total += (workspace.prior.workspaces + workspace.expected.workspaces).reduce(0) { total, item in
-                    total + item.name.utf8.count + (item.rootPath?.utf8.count ?? 0) + item.referencePaths.reduce(0) { $0 + $1.utf8.count + 32 } + 256
+                    let layout = (item.stagingSlots?.count ?? 0) * MemoryLayout<HubStagingSlot>.stride
+                    let widths = (item.stagingColumns?.widths.count ?? 0) * MemoryLayout<Double>.stride
+                    let metadata = (item.stagingGroups ?? []).reduce(layout + widths) { $0 + $1.historyBytes }
+                    return total + item.name.utf8.count + (item.rootPath?.utf8.count ?? 0) + item.referencePaths.reduce(metadata) { $0 + $1.utf8.count + 32 } + 256
                 }
             }
             total += group.records.reduce(0) { $0 + $1.estimatedBytes }
-            if let references = group.references { total += (references.prior + references.expected).reduce(0) { $0 + $1.utf8.count + 32 } }
+            if let references = group.references { total += references.historyBytes }
             if let order = group.directoryOrder { total += ((order.prior ?? []) + (order.expected ?? [])).reduce(0) { $0 + $1.utf8.count + 32 } }
             for change in group.modelChanges + (group.originalRedoChanges ?? []) {
                 switch change {
-                case .references(let value): total += (value.prior + value.expected).reduce(0) { $0 + $1.utf8.count + 32 }
+                case .references(let value): total += value.historyBytes
                 case .order(let value): total += ((value.prior ?? []) + (value.expected ?? [])).reduce(0) { $0 + $1.utf8.count + 32 }
+                case .stagingColumns(_, let prior, let expected):
+                    total += 80 + ((prior?.widths.count ?? 0) + (expected?.widths.count ?? 0)) * MemoryLayout<Double>.stride
                 case .manualOrder: total += 32
                 }
             }
@@ -2241,10 +2685,13 @@ private enum HubFileModelUndoChange {
     private func canRestoreFileModelChanges(_ changes: [HubFileModelUndoChange]) -> Bool {
         changes.allSatisfy { change in
             switch change {
-            case .references(let value): return workspaces.first { $0.id == value.workspaceID }?.referencePaths == value.expected
+            case .references(let value): return workspaces.first { $0.id == value.workspaceID }.map(value.matches) == true
             case .order(let value):
                 guard let workspace = workspaces.first(where: { $0.id == value.workspaceID }) else { return false }
                 return workspace.directoryOrders?[value.directoryPath] == value.expected
+            case .stagingColumns(let id, _, let expected):
+                guard let shelf = stagingWorkspace, shelf.id == id else { return false }
+                return shelf.stagingColumns == expected
             case .manualOrder(_, let expected): return referenceManualOrder == expected
             }
         }
@@ -2254,8 +2701,8 @@ private enum HubFileModelUndoChange {
         changes.map { change in
             switch change {
             case .references(let value):
-                if let index = workspaces.firstIndex(where: { $0.id == value.workspaceID }) { workspaces[index].referencePaths = value.prior }
-                return .references(.init(workspaceID: value.workspaceID, prior: value.expected, expected: value.prior))
+                if let index = workspaces.firstIndex(where: { $0.id == value.workspaceID }) { value.restore(in: &workspaces[index]) }
+                return .references(value.inverse)
             case .order(let value):
                 if let index = workspaces.firstIndex(where: { $0.id == value.workspaceID }) {
                     if let prior = value.prior {
@@ -2264,6 +2711,9 @@ private enum HubFileModelUndoChange {
                     } else { workspaces[index].directoryOrders?.removeValue(forKey: value.directoryPath) }
                 }
                 return .order(.init(workspaceID: value.workspaceID, directoryPath: value.directoryPath, prior: value.expected, expected: value.prior))
+            case .stagingColumns(let id, let prior, let expected):
+                if let index = workspaces.firstIndex(where: { $0.id == id }) { workspaces[index].stagingColumns = prior }
+                return .stagingColumns(workspaceID: id, prior: expected, expected: prior)
             case .manualOrder(let prior, let expected):
                 referenceManualOrder = prior
                 return .manualOrder(prior: expected, expected: prior)
@@ -2276,11 +2726,16 @@ private enum HubFileModelUndoChange {
             switch change {
             case .references(let value):
                 guard let workspace = workspaces.first(where: { $0.id == value.workspaceID }) else { return nil }
-                return .references(.init(workspaceID: value.workspaceID, prior: value.prior, expected: workspace.referencePaths))
+                return .references(.init(workspaceID: value.workspaceID, prior: value.prior, expected: workspace.referencePaths,
+                                         priorGroups: value.priorGroups, expectedGroups: workspace.stagingGroups,
+                                         priorSlots: value.priorSlots, expectedSlots: workspace.stagingSlots))
             case .order(let value):
                 guard let workspace = workspaces.first(where: { $0.id == value.workspaceID }) else { return nil }
                 return .order(.init(workspaceID: value.workspaceID, directoryPath: value.directoryPath,
                     prior: value.prior, expected: workspace.directoryOrders?[value.directoryPath]))
+            case .stagingColumns(let id, let prior, _):
+                guard let shelf = stagingWorkspace, shelf.id == id else { return nil }
+                return .stagingColumns(workspaceID: id, prior: prior, expected: shelf.stagingColumns)
             case .manualOrder(let prior, _): return .manualOrder(prior: prior, expected: referenceManualOrder)
             }
         }
@@ -2289,8 +2744,9 @@ private enum HubFileModelUndoChange {
     private func inverseFileModelChanges(_ changes: [HubFileModelUndoChange]) -> [HubFileModelUndoChange] {
         changes.map { change in
             switch change {
-            case .references(let value): return .references(.init(workspaceID: value.workspaceID, prior: value.expected, expected: value.prior))
+            case .references(let value): return .references(value.inverse)
             case .order(let value): return .order(.init(workspaceID: value.workspaceID, directoryPath: value.directoryPath, prior: value.expected, expected: value.prior))
+            case .stagingColumns(let id, let prior, let expected): return .stagingColumns(workspaceID: id, prior: expected, expected: prior)
             case .manualOrder(let prior, let expected): return .manualOrder(prior: expected, expected: prior)
             }
         }
@@ -2402,8 +2858,8 @@ private enum HubFileModelUndoChange {
                 self.refreshInBackground()
                 var failures = outcome.failures
                 if failures.isEmpty, let reference = group.references {
-                    if let index = workspaces.firstIndex(where: { $0.id == reference.workspaceID }), workspaces[index].referencePaths == reference.expected {
-                        workspaces[index].referencePaths = reference.prior
+                    if let index = workspaces.firstIndex(where: { $0.id == reference.workspaceID }), reference.matches(workspaces[index]) {
+                        reference.restore(in: &workspaces[index])
                         refreshInBackground()
                     } else { failures.append(L("引用列表已变化，未移除本次添加的引用。")) }
                 }
@@ -2417,7 +2873,7 @@ private enum HubFileModelUndoChange {
                 if failures.isEmpty && outcome.inverseUnavailable == 0 {
                     var changes: [HubFileModelUndoChange] = []
                     if let reference = group.references {
-                        changes.append(.references(.init(workspaceID: reference.workspaceID, prior: reference.expected, expected: reference.prior)))
+                        changes.append(.references(reference.inverse))
                     }
                     if let order = group.directoryOrder {
                         changes.append(.order(.init(workspaceID: order.workspaceID, directoryPath: order.directoryPath, prior: order.expected, expected: order.prior)))
@@ -2668,7 +3124,10 @@ private enum HubFileModelUndoChange {
         let selection = selectedIDs.filter { !removed($0.path) }
         if !paths.isEmpty {
             var updated = workspaces
-            for index in updated.indices { updated[index].referencePaths.removeAll(where: removed) }
+            for index in updated.indices {
+                updated[index].referencePaths.removeAll(where: removed)
+                updated[index].reconcileStagingGroups()
+            }
             if workspaces != updated { workspaces = updated }
             // Do not let saved bookmarks silently follow deleted references
             // into Trash at the next launch.
@@ -2706,7 +3165,10 @@ private enum HubFileModelUndoChange {
                 recordDropInsertion(files, workspaceID: workspaceID, directoryPath: nil, priorOrder: insertionOrder, before: before)
             }
             if accepted, let labelOnDrop, let id = workspaceID, let fresh = workspaces.first(where: { $0.id == id }) {
-                let references = previous == fresh.referencePaths ? nil : HubDropReferenceUndo(workspaceID: id, prior: previous, expected: fresh.referencePaths)
+                let references = previous == fresh.referencePaths ? nil : HubDropReferenceUndo(
+                    workspaceID: id, prior: previous, expected: fresh.referencePaths,
+                    priorGroups: fresh.stagingGroups, expectedGroups: fresh.stagingGroups,
+                    priorSlots: fresh.stagingSlots, expectedSlots: fresh.stagingSlots)
                 if !assignDroppedColorLabel(labelOnDrop, urls: files, references: references, selectingDrop: selection) {
                     errorMessage = L("设置颜色标签失败：请稍后重试。")
                     refreshAfterDrop(selection)
@@ -2940,6 +3402,38 @@ private enum HubFileModelUndoChange {
             state.workspaces[index].rootPath = state.workspaces[index].rootPath.map(migrated)
             state.workspaces[index].customIconPath = state.workspaces[index].customIconPath.map(migrated)
             state.workspaces[index].referencePaths = state.workspaces[index].referencePaths.map(migrated)
+            if let groups = state.workspaces[index].stagingGroups {
+                guard state.workspaces[index].id == state.settings.stagingWorkspaceID,
+                      state.workspaces[index].mode == .references,
+                      groups.count <= Self.stagingGroupLimit, Set(groups.map(\.id)).count == groups.count,
+                      Set(groups.map(\.nameKey)).count == groups.count,
+                      groups.reduce(0, { $0 + $1.paths.count }) <= Self.maximumReferences,
+                      groups.allSatisfy({ group in
+                          HubStagingGroup.validName(group.name) && !HubStagingGroup.reservedName(group.name) &&
+                          (group.color.map { (1...7).contains($0) } ?? true) &&
+                          group.paths.allSatisfy { $0.hasPrefix("/") }
+                      }) else { throw HubFileError.corruptConfig }
+                var colored = groups
+                for i in colored.indices where colored[i].paletteIndex == nil { colored[i].paletteIndex = i }
+                state.workspaces[index].stagingGroups = colored
+                state.workspaces[index].reconcileStagingGroups(remap: migrated)
+            }
+            if let slots = state.workspaces[index].stagingSlots {
+                guard state.workspaces[index].id == state.settings.stagingWorkspaceID,
+                      state.workspaces[index].mode == .references,
+                      HubStagingSlot.valid(slots, for: state.workspaces[index].stagingGroups ?? []) else {
+                    throw HubFileError.corruptConfig
+                }
+                state.workspaces[index].arrangeCards(slots)
+            }
+            if let columns = state.workspaces[index].stagingColumns {
+                guard state.workspaces[index].id == state.settings.stagingWorkspaceID,
+                      state.workspaces[index].mode == .references, columns.isValid else { throw HubFileError.corruptConfig }
+                if columns == HubStagingColumns() { state.workspaces[index].stagingColumns = nil }
+            }
+            if state.workspaces[index].id == state.settings.stagingWorkspaceID {
+                state.workspaces[index].compactStagingColumns()
+            }
             if let orders = state.workspaces[index].directoryOrders {
                 state.workspaces[index].directoryOrders = Dictionary(orders.map { (migrated($0.key), $0.value.map(migrated)) }, uniquingKeysWith: { first, _ in first })
             }
@@ -2966,6 +3460,7 @@ private enum HubFileModelUndoChange {
         for url in activeScopes { url.stopAccessingSecurityScopedResource() }
         activeScopes = []
         bookmarkData = state.bookmarks
+        var relocatedGroupPaths: [String: String] = [:]
         for (oldPath, data) in state.bookmarks {
             var stale = false
             var resolved = try? URL(resolvingBookmarkData: data, options: [.withSecurityScope, .withoutUI], relativeTo: nil, bookmarkDataIsStale: &stale)
@@ -2973,6 +3468,7 @@ private enum HubFileModelUndoChange {
             guard let url = resolved else { continue }
             if url.startAccessingSecurityScopedResource() { activeScopes.append(url) }
             if url.path != oldPath {
+                relocatedGroupPaths[oldPath] = url.standardizedFileURL.path
                 for index in workspaces.indices {
                     if workspaces[index].rootPath == oldPath { workspaces[index].rootPath = url.path }
                     workspaces[index].referencePaths = workspaces[index].referencePaths.map { $0 == oldPath ? url.path : $0 }
@@ -2983,6 +3479,13 @@ private enum HubFileModelUndoChange {
             if stale, let renewed = try? url.bookmarkData(options: [.withSecurityScope], includingResourceValuesForKeys: nil, relativeTo: nil) {
                 bookmarkData[url.path] = renewed
             }
+        }
+        if let id = settings.stagingWorkspaceID, let index = workspaces.firstIndex(where: { $0.id == id }),
+           workspaces[index].stagingGroups != nil {
+            var shelf = workspaces[index]
+            shelf.referencePaths = uniquePaths(shelf.referencePaths.map { URL(fileURLWithPath: $0).standardizedFileURL.path })
+            shelf.reconcileStagingGroups { relocatedGroupPaths[$0] ?? URL(fileURLWithPath: $0).standardizedFileURL.path }
+            workspaces[index] = shelf
         }
         if !isTodoWorkspace && !availableWorkspaces.contains(where: { $0.id == selectedWorkspaceID }) {
             selectedWorkspaceID = availableWorkspaces.first?.id

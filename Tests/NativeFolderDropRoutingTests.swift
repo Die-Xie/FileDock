@@ -54,7 +54,10 @@ import SwiftUI
         model.settings.favoriteShortcutEnabled = false; model.settings.recentShortcutEnabled = false
         model.settings.airDropEnabled = false
         model.settings.stagingEnabled = scenario == .staging
-        if scenario == .staging { model.settings.stagingWorkspaceID = workspace.id }
+        if scenario == .staging {
+            model.settings.stagingWorkspaceID = workspace.id
+            model.settings.stagingViewMode = mode
+        }
         model.settings.groupsEnabled = scenario == .grouped
         model.viewMode = mode
         model.selectWorkspace(scenario == .crossTab ? sourceWorkspace.id : workspace.id)
@@ -83,8 +86,8 @@ import SwiftUI
         let router = routers[0]
         router.currentEventType = { .leftMouseDragged }; router.currentEventIsLocalPress = { false }; router.primaryMousePressed = { true }
         let cells = descendants(host).compactMap { $0 as? HubFileDragBridge.FileDragView }
-        guard let targetCell = cells.first(where: { $0.entryURL == target }), let packageCell = cells.first(where: { $0.entryURL == package }) else {
-            preconditionFailure("Target folder and package must be visible: \(mode), \(scenario)")
+        guard let targetCell = cells.first(where: { $0.entryURL == target }) else {
+            preconditionFailure("Target folder must be visible: \(mode), \(scenario)")
         }
         let targetRect = targetCell.convert(targetCell.bounds, to: router)
         // In rows the actual folder icon is near the leading edge, not at the
@@ -106,6 +109,13 @@ import SwiftUI
         info.draggingSourceOperationMask = scenario.copy ? [.copy] : [.move, .copy]
         info.numberOfValidItemsForDrop = moving.count
         info.draggingLocation = router.convert(center, to: nil)
+        if scenario == .staging {
+            precondition(router.draggingEntered(info) == .move && feedback?.action == .reorder)
+            precondition(router.prepareForDragOperation(info) && router.performDragOperation(info))
+            precondition(moving.allSatisfy { fm.fileExists(atPath: $0.path) })
+            router.concludeDragOperation(info)
+            return
+        }
         let expected: NSDragOperation = scenario.copy ? .copy : .move
         precondition(router.draggingEntered(info) == expected, "A folder center must offer a filesystem transfer: \(mode), \(scenario)")
         precondition(feedback?.action == (scenario.copy ? .copy : .move) && feedback?.insertion == false,
@@ -120,6 +130,7 @@ import SwiftUI
             info.draggingLocation = router.convert(edge, to: nil)
             precondition(router.draggingUpdated(info) == .move && feedback?.action == .reorder && feedback?.insertion == true,
                 "Folder edge must still expose a manual insertion line in \(mode)")
+            guard let packageCell = cells.first(where: { $0.entryURL == package }) else { preconditionFailure("Missing package") }
             let packageRect = packageCell.convert(packageCell.bounds, to: router)
             info.draggingLocation = router.convert(CGPoint(x: packageRect.midX, y: packageRect.midY), to: nil)
             precondition(router.draggingUpdated(info) == .move && feedback?.action == .reorder && feedback?.insertion == true,

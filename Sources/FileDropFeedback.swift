@@ -6,11 +6,14 @@ enum HubFileDropRegion: Hashable {
     case content, workspace(UUID), staging, airDrop, item(URL), tabViewport(UUID)
     case header, headerControls, headerMusic, colorLabel(Int)
     case todoShortcut, todoTask(UUID), todoCreate, todoViewport
+    case stagingGroup(UUID?), stagingRows(UUID?)
 
     func visibleFrame(in regions: [Self: CGRect]) -> CGRect {
         let frame = regions[self] ?? .zero
         if case .workspace(let id) = self, let viewport = regions[.tabViewport(id)] { return frame.intersection(viewport) }
         switch self {
+        case .stagingGroup:
+            return regions[.content].map { frame.intersection($0) } ?? .null
         case .todoTask:
             return regions[.todoViewport].map { frame.intersection($0) } ?? .null
         default:
@@ -27,14 +30,17 @@ enum HubFileDropRegion: Hashable {
             if hypot(point.x - ball.midX, point.y - ball.midY) <= radius { return .todoCreate }
         }
         // Header destinations take priority over the content only at boundaries.
+        var card: Self?
         for region in regions.keys {
             switch region {
             case .workspace, .staging, .colorLabel, .todoShortcut, .todoTask:
                 if region.visibleFrame(in: regions).contains(point) { return region }
+            case .stagingGroup:
+                if region.visibleFrame(in: regions).contains(point) { card = region }
             default: break
             }
         }
-        return regions[.content]?.contains(point) == true ? .content : nil
+        return card ?? (regions[.content]?.contains(point) == true ? .content : nil)
     }
 
 
@@ -48,7 +54,7 @@ struct HubFileDropRegionKey: PreferenceKey {
 }
 
 struct HubFileDropPlan {
-    enum Action { case move, copy, reference, reorder, groupedReorderBlocked, airDrop, createWorkspace, colorLabel, colorLabelMove, colorLabelCopy, todoAttach, todoCreate }
+    enum Action { case move, copy, reference, reorder, groupedReorderBlocked, airDrop, createWorkspace, colorLabel, colorLabelMove, colorLabelCopy, todoAttach, todoCreate, stageInGroup, createStagingGroup }
     var workspaceID: UUID?
     var directory: URL?
     var item: URL?
@@ -65,12 +71,15 @@ struct HubFileDropFeedback: Equatable {
     var count: Int
     var action: HubFileDropPlan.Action
     var insertion: Bool
+    var firstFile: String? = nil
 
     private var verb: String {
         switch action {
         case .move: return L("移动")
         case .copy: return L("复制")
         case .reference: return L("添加引用")
+        case .stageInGroup: return L("归入分组")
+        case .createStagingGroup: return L("新建分组")
         case .reorder: return L("调整顺序")
         case .groupedReorderBlocked: return L("调整顺序")
         case .airDrop: return L("通过 AirDrop 发送")
@@ -85,6 +94,8 @@ struct HubFileDropFeedback: Equatable {
         case .move: return "arrow.right.doc.on.clipboard"
         case .copy: return "plus.square.on.square"
         case .reference: return "link"
+        case .stageInGroup: return "rectangle.stack.badge.plus"
+        case .createStagingGroup: return "plus.rectangle.on.rectangle"
         case .reorder: return "arrow.up.arrow.down"
         case .groupedReorderBlocked: return "nosign"
         case .airDrop: return "airplayaudio"
@@ -95,6 +106,8 @@ struct HubFileDropFeedback: Equatable {
         }
     }
     var prompt: String {
+        if action == .createStagingGroup { return L("松开新建「\(title)」") }
+        if action == .stageInGroup { return L("松开将 \(count) 项归入「\(title)」") }
         if action == .groupedReorderBlocked { return L("只能在同一群组内调整顺序") }
         if action == .todoAttach { return L("松开以附加到「\(title)」") }
         if action == .todoCreate { return L("松开以创建待办") }
@@ -104,7 +117,36 @@ struct HubFileDropFeedback: Equatable {
         if action == .colorLabelCopy { return L("松开以拷入并设色 \(count) 项 · \(title)；当前文件夹内仅设色") }
         return action == .airDrop ? L("松开以通过 AirDrop 发送 \(count) 项") : L("松开以\(verb) \(count) 项 · \(title)")
     }
-    func overlay(in size: CGSize) -> some View {
+    @ViewBuilder func overlay(in size: CGSize) -> some View {
+        if action == .createStagingGroup && !insertion {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 7) {
+                    Image(systemName: symbol).foregroundStyle(Color.accentColor)
+                    Text(prompt).fontWeight(.semibold).lineLimit(1).truncationMode(.middle)
+                    Spacer(minLength: 2)
+                    if count > 0 {
+                        Text("\(count)").font(.caption.monospacedDigit())
+                            .padding(.horizontal, 6).padding(.vertical, 2)
+                            .background(Color.accentColor.opacity(0.15), in: Capsule())
+                    }
+                }
+                if let firstFile, rect.height > 60 {
+                    Label(firstFile, systemImage: "doc").foregroundStyle(.secondary)
+                        .font(.callout).lineLimit(1).truncationMode(.middle)
+                }
+            }
+            .padding(.horizontal, 14).frame(width: rect.width, height: rect.height)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+            .background(Color.accentColor.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
+            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.accentColor,
+                style: StrokeStyle(lineWidth: 1.5, dash: [6, 4])))
+            .position(x: rect.midX, y: rect.midY).frame(width: size.width, height: size.height)
+            .allowsHitTesting(false)
+        } else {
+            ordinaryOverlay(in: size)
+        }
+    }
+    private func ordinaryOverlay(in size: CGSize) -> some View {
         ZStack(alignment: .topLeading) {
             if insertion {
                 Capsule().fill(Color.accentColor)

@@ -79,6 +79,10 @@ swiftc -swift-version 5 Sources/Localization.swift Sources/LocalizationCatalog.s
     -framework AppKit -framework Carbon -framework Combine -framework UniformTypeIdentifiers
 .build/staging-workspace-tests
 swiftc -swift-version 5 Sources/Localization.swift Sources/LocalizationCatalog.swift -parse-as-library -module-cache-path .build/module-cache \
+    Sources/GlobalShortcuts.swift Sources/WindowPresentation.swift Sources/RecentFiles.swift Sources/FileAppearance.swift Sources/WorkspaceShortcutOrder.swift Sources/DropUndo.swift Sources/FileOperationUndo.swift Sources/HubModel.swift Sources/FileType.swift Sources/FolderWorkspacePreparation.swift Sources/FinderFileActions.swift Sources/FolderArtwork.swift Sources/DirectoryLoader.swift Tests/ModelTestSupport.swift Tests/StagingGroupsTests.swift -o .build/staging-groups-tests \
+    -framework AppKit -framework Carbon -framework Combine -framework UniformTypeIdentifiers
+.build/staging-groups-tests
+swiftc -swift-version 5 Sources/Localization.swift Sources/LocalizationCatalog.swift -parse-as-library -module-cache-path .build/module-cache \
     Sources/ImageImport.swift Tests/ImageImportTests.swift -o .build/image-tests \
     -framework ImageIO -framework UniformTypeIdentifiers -framework CoreGraphics
 .build/image-tests
@@ -275,6 +279,14 @@ swiftc -swift-version 5 -parse-as-library -module-cache-path .build/module-cache
 TASK_VIEW_TEST_SOURCES=(Sources/*.swift)
 TASK_VIEW_TEST_SOURCES=("${TASK_VIEW_TEST_SOURCES[@]:#Sources/AppMain.swift}")
 swiftc -swift-version 5 -parse-as-library -module-cache-path .build/module-cache "${TASK_VIEW_TEST_SOURCES[@]}" \
+    Tests/TodoInteractionTests.swift -o .build/todo-interaction-tests \
+    -F "$TASK_SPARKLE" -framework Sparkle -Xlinker -rpath -Xlinker "$TASK_SPARKLE"
+.build/todo-interaction-tests
+swiftc -swift-version 5 -parse-as-library -module-cache-path .build/module-cache "${TASK_VIEW_TEST_SOURCES[@]}" \
+    Tests/TodoAttachmentActionsTests.swift -o .build/todo-attachment-actions-tests \
+    -F "$TASK_SPARKLE" -framework Sparkle -Xlinker -rpath -Xlinker "$TASK_SPARKLE"
+.build/todo-attachment-actions-tests
+swiftc -swift-version 5 -parse-as-library -module-cache-path .build/module-cache "${TASK_VIEW_TEST_SOURCES[@]}" \
     Tests/ModelTestSupport.swift Tests/FooterFilterMotionTests.swift -o .build/footer-filter-motion-tests \
     -framework AppKit -framework SwiftUI -framework Combine -framework Carbon -framework Quartz \
     -framework QuickLookThumbnailing -framework ImageIO -framework ServiceManagement -framework UniformTypeIdentifiers -framework ApplicationServices \
@@ -360,6 +372,12 @@ swiftc -swift-version 5 -O -parse-as-library -module-cache-path .build/module-ca
     -framework QuickLookThumbnailing -framework ImageIO -framework ServiceManagement -framework UniformTypeIdentifiers -framework ApplicationServices \
     -F "$TASK_SPARKLE" -framework Sparkle -Xlinker -rpath -Xlinker "$TASK_SPARKLE"
 .build/entry-grouping-tests
+swiftc -swift-version 5 -O -parse-as-library -module-cache-path .build/module-cache "${TASK_VIEW_TEST_SOURCES[@]}" \
+    Tests/ModelTestSupport.swift Tests/StagingCardNativeTests.swift -o .build/staging-card-native-tests \
+    -framework AppKit -framework SwiftUI -framework Combine -framework Carbon -framework Quartz \
+    -framework QuickLookThumbnailing -framework ImageIO -framework ServiceManagement -framework UniformTypeIdentifiers -framework ApplicationServices \
+    -F "$TASK_SPARKLE" -framework Sparkle -Xlinker -rpath -Xlinker "$TASK_SPARKLE"
+.build/staging-card-native-tests
 swiftc -swift-version 5 -parse-as-library -module-cache-path .build/module-cache "${TASK_VIEW_TEST_SOURCES[@]}" \
     Tests/ModelTestSupport.swift Tests/InlineRenameTests.swift -o .build/inline-rename-tests \
     -framework AppKit -framework SwiftUI -framework Combine -framework Carbon -framework Quartz \

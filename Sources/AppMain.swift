@@ -16,6 +16,8 @@ final class HubPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
     override func cancelOperation(_ sender: Any?) {
+        if let grip = HubStagingColumnGrip.GripView.active { grip.cancel(); return }
+        if let handle = HubStagingCardDragBridge.HandleView.active { handle.cancel(); return }
         if HubMarqueeSelectionState.isSelecting { HubMarqueeSelectionState.cancel(); return }
         if HubFileDragState.isDragging || HubWorkspaceDragState.isDragging { return }
         hubDelegate?.hidePanel()
@@ -26,10 +28,12 @@ final class HubPanel: NSPanel {
             !HubFileDragState.isDragging && !HubWorkspaceDragState.isDragging && !HubMarqueeSelectionState.isSelecting
     }
     @objc func copy(_ sender: Any?) {
+        if canHandleHistory, clipboardModel?.isTodoWorkspace == true { hubDelegate?.copyTodoAttachments(); return }
         guard canHandleFileClipboard else { return }
         clipboardModel?.copySelectedFiles()
     }
     @objc func paste(_ sender: Any?) {
+        if canHandleHistory, clipboardModel?.isTodoWorkspace == true { hubDelegate?.pasteTodoClipboard(); return }
         guard canHandleFileClipboard else { return }
         clipboardModel?.pasteFiles()
     }
@@ -47,8 +51,8 @@ final class HubPanel: NSPanel {
         _ = hubDelegate?.performHistory(redo: true)
     }
     override func validateUserInterfaceItem(_ item: NSValidatedUserInterfaceItem) -> Bool {
-        if item.action == #selector(copy(_:)) { return canHandleFileClipboard && clipboardModel?.selectedURLs.isEmpty == false }
-        if item.action == #selector(paste(_:)) { return canHandleFileClipboard && clipboardModel?.canPasteFiles == true }
+        if item.action == #selector(copy(_:)) { return (canHandleHistory && clipboardModel?.isTodoWorkspace == true && hubDelegate?.canCopyTodoAttachments == true) || (canHandleFileClipboard && clipboardModel?.selectedURLs.isEmpty == false) }
+        if item.action == #selector(paste(_:)) { return (canHandleHistory && clipboardModel?.isTodoWorkspace == true) || (canHandleFileClipboard && clipboardModel?.canPasteFiles == true) }
         if item.action == #selector(undo(_:)) { return canHandleHistory && hubDelegate?.canUndoGlobal == true }
         if item.action == #selector(redo(_:)) { return canHandleHistory && hubDelegate?.canRedoGlobal == true }
         return super.validateUserInterfaceItem(item)
@@ -559,6 +563,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @pre
         }
     }
 
+    var canCopyTodoAttachments: Bool { !todos.selectedAttachmentURLs.isEmpty }
+    func copyTodoAttachments() { model.copyFiles(todos.selectedAttachmentURLs) }
+
+    func pasteTodoClipboard() { todos.pasteClipboard(into: todos.clipboardTargetID) }
+
     var canUndoGlobal: Bool { operationHistory?.canUndo == true }
     var canRedoGlobal: Bool { operationHistory?.canRedo == true }
     @discardableResult func performHistory(redo: Bool) -> Bool {
@@ -566,6 +575,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @pre
     }
 
     private func handleKeyboard(_ event: NSEvent) -> Bool {
+        if let grip = HubStagingColumnGrip.GripView.active, event.window === panel {
+            if event.keyCode == UInt16(kVK_Escape) { grip.cancel() }
+            return true
+        }
+        if let handle = HubStagingCardDragBridge.HandleView.active, event.window === panel {
+            if event.keyCode == UInt16(kVK_Escape) { handle.cancel() }
+            return true
+        }
         if surface.isResizing {
             if event.keyCode == UInt16(kVK_Escape) { surface.cancelResize() }
             return true
@@ -656,6 +673,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @pre
     }
 
     func hidePanel() {
+        HubStagingColumnGrip.GripView.active?.cancel()
+        HubStagingCardDragBridge.HandleView.active?.cancel()
         guard desiredVisible, !hasActiveDialog else { return }
         fileDragReentry.reset()
         HubMarqueeSelectionState.cancel()
@@ -963,6 +982,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @pre
     }
 
     private func tick() {
+        HubStagingColumnGrip.GripView.active?.reconcile(mousePressed: NSEvent.pressedMouseButtons & 1 != 0,
+                                                       now: ProcessInfo.processInfo.systemUptime)
+        HubStagingCardDragBridge.HandleView.active?.reconcile(mousePressed: NSEvent.pressedMouseButtons & 1 != 0,
+                                                             now: ProcessInfo.processInfo.systemUptime)
         HubFileDragState.reconcile(mousePressed: NSEvent.pressedMouseButtons & 1 != 0, now: ProcessInfo.processInfo.systemUptime)
         HubWorkspaceDragState.reconcile(mousePressed: NSEvent.pressedMouseButtons & 1 != 0, now: ProcessInfo.processInfo.systemUptime)
         guard let model, let panel else { return }
@@ -1021,6 +1044,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @pre
             let insideBridge = attachedToNotch && !embeddedAtNotch && bridgeView.containsVisiblePoint(bridgePoint)
             if insideSurface { hoverDismissal.notePointerEntered() }
             if !surface.isAnimating, !surface.isResizing, !HubFileDragState.isDragging, !HubWorkspaceDragState.isDragging, !HubMarqueeSelectionState.isSelecting, !panel.inLiveResize,
+               HubStagingCardDragBridge.HandleView.active == nil, HubStagingColumnGrip.GripView.active == nil,
                windowDragSession == nil, now.timeIntervalSince(lastRefresh) > 2 {
                 model.refreshInBackground(ifDue: true); lastRefresh = now
             }

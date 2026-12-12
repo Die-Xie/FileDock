@@ -165,6 +165,7 @@ final class HubTodoStore: ObservableObject {
         var version = 1
         var tasks: [HubTodo] = []
         var tags: [HubTodoTag] = []
+        var manualOrder: [UUID]? = nil
     }
 
     static let attachmentLimit = 64
@@ -188,9 +189,51 @@ final class HubTodoStore: ObservableObject {
     @Published var period = HubTodoPeriod.all
     @Published var tagFilter: UUID?
     var remindersChanged: (() -> Void)?
+    var clipboardTargetID: UUID?
+    var clipboardAttachmentIDs = Set<UUID>()
+    var selectedAttachmentURLs: [URL] {
+        guard let id = clipboardTargetID, let task = task(id) else { return [] }
+        return task.attachments.filter { clipboardAttachmentIDs.contains($0.id) }.compactMap { $0.resolve() }
+    }
+    var clipboardImportsURL: URL { url.deletingPathExtension().appendingPathComponent("Clipboard", isDirectory: true) }
 
     var tasks: [HubTodo] { document.tasks }
     var tags: [HubTodoTag] { document.tags }
+    var orderedTasks: [HubTodo] {
+        let ranks = Dictionary((document.manualOrder ?? []).enumerated().map { ($0.element, $0.offset) }, uniquingKeysWith: { first, _ in first })
+        return tasks.enumerated().sorted { lhs, rhs in
+            if !ranks.isEmpty {
+                let l = ranks[lhs.element.id], r = ranks[rhs.element.id]
+                if l != r { return (l ?? -1) < (r ?? -1) }
+            }
+            if (lhs.element.completedAt == nil) != (rhs.element.completedAt == nil) { return lhs.element.completedAt == nil }
+            if let l = lhs.element.completedAt, let r = rhs.element.completedAt, l != r { return l > r }
+            let l = lhs.element.deadline?.displayDate(in: HubTodoDeadline.localCalendar) ?? .distantFuture
+            let r = rhs.element.deadline?.displayDate(in: HubTodoDeadline.localCalendar) ?? .distantFuture
+            return l == r ? lhs.offset < rhs.offset : l < r
+        }.map(\.element)
+    }
+
+    @discardableResult
+    func reorder(_ source: UUID, relativeTo target: UUID, after: Bool, visibleIDs: [UUID]) -> Bool {
+        let visible = Set(visibleIDs)
+        guard source != target, visible.count == visibleIDs.count, visible.contains(source), visible.contains(target),
+              let sourceTask = task(source), let targetTask = task(target),
+              (sourceTask.completedAt == nil) == (targetTask.completedAt == nil) else { return false }
+        var full = orderedTasks.map(\.id)
+        var rows = full.filter { visible.contains($0) }
+        guard rows == visibleIDs, let index = rows.firstIndex(of: source) else { return false }
+        rows.remove(at: index)
+        guard let targetIndex = rows.firstIndex(of: target) else { return false }
+        rows.insert(source, at: targetIndex + (after ? 1 : 0))
+        guard rows != visibleIDs else { return false }
+        var position = 0
+        for index in full.indices where visible.contains(full[index]) {
+            full[index] = rows[position]; position += 1
+        }
+        return commit { $0.manualOrder = full }
+    }
+
     private let url: URL
     private struct HistoryEntry {
         var document: Document
@@ -233,7 +276,8 @@ final class HubTodoStore: ObservableObject {
             }
             guard data.count <= Self.maximumBytes else { throw CocoaError(.fileReadCorruptFile) }
             let loaded = try JSONDecoder().decode(Document.self, from: data)
-            guard loaded.version == 1, loaded.tasks.count <= Self.maximumTasks, loaded.tags.count <= Self.maximumTags,
+            guard Set(loaded.manualOrder ?? []).count == (loaded.manualOrder ?? []).count,
+                  (loaded.manualOrder?.count ?? 0) <= Self.maximumTasks, loaded.version == 1, loaded.tasks.count <= Self.maximumTasks, loaded.tags.count <= Self.maximumTags,
                   Set(loaded.tasks.map(\.id)).count == loaded.tasks.count,
                   Set(loaded.tags.map(\.id)).count == loaded.tags.count,
                   loaded.tasks.allSatisfy({ task in
@@ -524,6 +568,8 @@ final class HubTodoStore: ObservableObject {
         guard !loadFailed else { return false }
         var updated = document
         change(&updated)
+        let liveIDs = Set(updated.tasks.map(\.id))
+        updated.manualOrder = updated.manualOrder?.filter { liveIDs.contains($0) }
         guard updated != document else { return true }
         guard updated.tasks.count <= Self.maximumTasks, updated.tags.count <= Self.maximumTags else {
             message = L("待办存储已满。")

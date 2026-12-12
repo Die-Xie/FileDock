@@ -6,7 +6,7 @@ let hubWorkspaceDragDidBegin = Notification.Name("HubWorkspaceDragDidBegin")
 let hubWorkspaceDragDidEnd = Notification.Name("HubWorkspaceDragDidEnd")
 
 enum HubWorkspaceDragDomain: String {
-    case workspace, shortcut
+    case workspace, shortcut, todo
 }
 
 struct HubWorkspaceDragPayload: Equatable {
@@ -153,10 +153,10 @@ struct HubWorkspaceDragBridge: NSViewRepresentable {
         view.updateWorkspaceRegistration()
     }
 
-    static func autoscrollWorkspace(id: UUID) {
-        guard HubWorkspaceDragState.current?.domain == .workspace,
+    static func autoscrollWorkspace(id: UUID, domain: HubWorkspaceDragDomain = .workspace) {
+        guard HubWorkspaceDragState.current?.domain == domain,
               let view = WorkspaceDragView.workspaceViews.object(forKey: id as NSUUID),
-              view.workspaceID == id, view.domain == .workspace,
+              view.workspaceID == id, view.domain == domain,
               !view.isHiddenOrHasHiddenAncestor, !view.bounds.intersection(view.visibleRect).isEmpty,
               let window = view.window, let event = NSApp.currentEvent,
               event.type == .leftMouseDragged,
@@ -236,13 +236,13 @@ struct HubWorkspaceDragBridge: NSViewRepresentable {
 
         fileprivate func updateWorkspaceRegistration() {
             if let previous = registeredWorkspaceID,
-               (previous != workspaceID || domain != .workspace || window == nil) {
+               (previous != workspaceID || (domain != .workspace && domain != .todo) || window == nil) {
                 if Self.workspaceViews.object(forKey: previous as NSUUID) === self {
                     Self.workspaceViews.removeObject(forKey: previous as NSUUID)
                 }
                 registeredWorkspaceID = nil
             }
-            if domain == .workspace, window != nil {
+            if domain == .workspace || domain == .todo, window != nil {
                 Self.workspaceViews.setObject(self, forKey: workspaceID as NSUUID)
                 registeredWorkspaceID = workspaceID
             }

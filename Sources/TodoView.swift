@@ -6,6 +6,19 @@ enum HubTodoDropTarget: Equatable {
     case idle, browsing, create, task(UUID)
 }
 
+private struct HubTodoReorderRegion {
+    var rows: [UUID: Anchor<CGRect>] = [:]
+    var viewport: Anchor<CGRect>?
+}
+private struct HubTodoReorderKey: PreferenceKey {
+    static var defaultValue = HubTodoReorderRegion()
+    static func reduce(value: inout HubTodoReorderRegion, nextValue: () -> HubTodoReorderRegion) {
+        let next = nextValue()
+        value.rows.merge(next.rows, uniquingKeysWith: { _, new in new })
+        if let viewport = next.viewport { value.viewport = viewport }
+    }
+}
+
 private struct HubTodoAttachmentSelectionRegion {
     var items: [URL: Anchor<CGRect>] = [:]
     var controls: [Anchor<CGRect>] = []
@@ -168,6 +181,7 @@ private extension HubTodoPeriod {
 @MainActor
 struct HubTodoView<MusicBar: View, Controls: View>: View {
     @ObservedObject var store: HubTodoStore
+    @ObservedObject var fileModel: HubModel
     var isPresented: Bool
     var dropTarget: HubTodoDropTarget
     var dropMotion: HubInterfaceMotion
@@ -212,7 +226,7 @@ struct HubTodoView<MusicBar: View, Controls: View>: View {
     private var visibleTasks: [HubTodo] {
         let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
         let matchingTags = query.isEmpty ? [] : Set(store.tags.filter { $0.name.localizedStandardContains(query) }.map(\.id))
-        return store.tasks.filter { task in
+        return store.orderedTasks.filter { task in
             period.includes(task, now: now, calendar: calendar) &&
                 (tagFilter.map { task.tags.contains($0) } ?? true) &&
                 (query.isEmpty || task.title.localizedStandardContains(query) || task.note.localizedStandardContains(query) ||
@@ -223,14 +237,7 @@ struct HubTodoView<MusicBar: View, Controls: View>: View {
     var body: some View {
         let visible = visibleTasks
         let open = visible.filter { displayedCompletionDate($0) == nil }
-        let dated: [(task: HubTodo, date: Date, order: Int)] = visible.enumerated().compactMap { index, task in
-            guard let date = displayedCompletionDate(task) else { return nil }
-            return (task, date, index)
-        }
-        let completed = dated.sorted { lhs, rhs in
-            if lhs.date == rhs.date { return lhs.order < rhs.order }
-            return lhs.date > rhs.date
-        }.map(\.task)
+        let completed = visible.filter { displayedCompletionDate($0) != nil }
         let sections = sectioned(open)
         let sortedRows = sections.flatMap(\.tasks) + (showCompleted ? completed : [])
         let selectable = sortedRows.filter { move(for: $0) == nil }.map(\.id)
@@ -306,8 +313,35 @@ struct HubTodoView<MusicBar: View, Controls: View>: View {
                 }
             }
         }
+        .overlayPreferenceValue(HubTodoReorderKey.self) { region in
+            GeometryReader { geometry in
+                if let anchor = region.viewport {
+                    let viewport = geometry[anchor]
+                    let groups = sections.map { $0.tasks.filter { move(for: $0) == nil }.map(\.id) } +
+                        (showCompleted ? [completed.map(\.id)] : [])
+                    HubShortcutReorderDropBridge(frames: region.rows.mapValues {
+                        geometry[$0].offsetBy(dx: -viewport.minX, dy: -viewport.minY)
+                    }, domain: .todo, vertical: true, groups: groups,
+                    enabled: isPresented && !selecting && renamingID == nil && !composerOpen,
+                    onHover: { HubWorkspaceDragBridge.autoscrollWorkspace(id: $0, domain: .todo) },
+                    onReorder: { source, target, after in
+                        guard let group = groups.first(where: { $0.contains(source) }), group.contains(target) else { return }
+                        withAnimation(motion.selection) {
+                            _ = store.reorder(source, relativeTo: target, after: after, visibleIDs: group)
+                        }
+                    })
+                    .frame(width: viewport.width, height: viewport.height)
+                    .offset(x: viewport.minX, y: viewport.minY)
+                }
+            }
+        }
         .background(HubKeyMonitor { event in
             guard isPresented else { return false }
+            if HubClipboardShortcut.resolve(keyCode: event.keyCode, modifiers: event.modifierFlags) == .paste {
+                store.pasteClipboard(into: expanded)
+                return true
+            }
+            if focusedAttachment != nil && !(event.modifierFlags.intersection([.command, .shift, .option, .control]) == .command && event.charactersIgnoringModifiers == "n") { return false }
             let shortcut = event.modifierFlags.intersection([.command, .shift, .option, .control])
             if shortcut == .command && event.charactersIgnoringModifiers == "a" && !selectable.isEmpty {
                 beginSelection()
@@ -334,7 +368,7 @@ struct HubTodoView<MusicBar: View, Controls: View>: View {
             preview(attachment)
             return true
         })
-        .onChange(of: expanded) { _ in focusedAttachment = nil }
+        .onChange(of: expanded) { store.clipboardTargetID = $0; store.clipboardAttachmentIDs = []; focusedAttachment = nil }
         .onPreferenceChange(HubTodoEditorHeightKey.self) { editorHeights = $0 }
         .onReceive(NotificationCenter.default.publisher(for: NSScrollView.didEndLiveScrollNotification)) { note in
             if note.object as? NSScrollView === scrollPosition.probe?.enclosingScrollView { trimScrollReserve() }
@@ -377,7 +411,7 @@ struct HubTodoView<MusicBar: View, Controls: View>: View {
                 catch { break }
             }
         }
-        .onDisappear { archiveTransition?.cancel(); periodHover.cancel() }
+        .onDisappear { store.clipboardTargetID = nil; archiveTransition?.cancel(); periodHover.cancel() }
         .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in now = Date() }
         .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)) { _ in now = Date() }
     }
@@ -581,6 +615,7 @@ struct HubTodoView<MusicBar: View, Controls: View>: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .transformAnchorPreference(key: HubFileDropRegionKey.self, value: .bounds) { $0[.todoViewport] = $1 }
             .transformAnchorPreference(key: HubTodoAttachmentSelectionKey.self, value: .bounds) { $0.clip = $1 }
+            .transformAnchorPreference(key: HubTodoReorderKey.self, value: .bounds) { $0.viewport = $1 }
             .onAppear { if let request = store.revealRequest { reveal(request, reader: reader) } }
             .onChange(of: store.revealRequest) { if let id = $0 { reveal(id, reader: reader) } }
             .onChange(of: restoreFocus) { focus in
@@ -683,10 +718,7 @@ struct HubTodoView<MusicBar: View, Controls: View>: View {
             let date = task.deadline?.displayDate(in: calendar) ?? Date.distantFuture
             return (index, task, date)
         }
-        let ordered = dates.sorted { left, right in
-            if left.2 == right.2 { return left.0 < right.0 }
-            return left.2 < right.2
-        }
+        let ordered = dates
         if period != .all { return [(nil, ordered.map { $0.1 })] }
         for (_, task, date) in ordered {
             if task.deadline == nil { undated.append(task) }
@@ -769,6 +801,9 @@ struct HubTodoView<MusicBar: View, Controls: View>: View {
                 region.extendsToBottom = extendsToBottom
             }
         }
+        .anchorPreference(key: HubTodoReorderKey.self, value: .bounds) {
+            HubTodoReorderRegion(rows: !isFading && (!archived || (showCompleted && archiveRowsRevealed)) ? [task.id: $0] : [:])
+        }
         .id(HubTodoListItem.ID.task(task.id, archived: archived))
     }
 
@@ -810,27 +845,25 @@ struct HubTodoView<MusicBar: View, Controls: View>: View {
                         if !Task.isCancelled { focus = .rename }
                     }
                 } else {
-                    Button {
-                        let flags = NSApp.currentEvent?.modifierFlags ?? []
-                        if selecting || !flags.intersection([.command, .shift]).isEmpty {
-                            selectRow(task.id, in: selectable, extending: flags.contains(.shift))
-                        } else {
-                            closeComposer()
-                            cancelRename()
-                            selection.remember(task.id)
-                            changeExpanded(isExpanded ? nil : task.id)
-                        }
-                    } label: { taskSummary(task, expanded: isExpanded, targeted: targeted) }
+                    Button { activateTask(task, isExpanded: isExpanded, selectable: selectable) } label: { taskSummary(task, expanded: isExpanded, targeted: targeted) }
                     .buttonStyle(.plain)
                     .disabled(isMoving)
                     .help(task.title)
+                    .overlay {
+                        if !isMoving && !selecting && renamingID == nil && !composerOpen {
+                            HubWorkspaceDragBridge(workspaceID: task.id, title: task.title, domain: .todo,
+                                symbol: "checklist", acceptsReorderDrops: false,
+                                onSelect: { activateTask(task, isExpanded: isExpanded, selectable: selectable) },
+                                onReorder: { _, _, _ in }, onDragStateChanged: { _ in })
+                        }
+                    }
                     taskMenu(task).disabled(isMoving)
                 }
             }
             .frame(minHeight: 36)
             .todoAttachmentControl(isExpanded)
             HubTodoDisclosure(expanded: isExpanded, motion: motion) {
-                HubTodoEditor(store: store, task: task, tags: tags(for: task),
+                HubTodoEditor(store: store, fileModel: fileModel, isPresented: isPresented && isExpanded, task: task, tags: tags(for: task),
                               focusedAttachment: $focusedAttachment, preview: preview)
                     .padding(.leading, 35).padding(.trailing, 12).padding(.bottom, 10)
                     .background {
@@ -853,6 +886,18 @@ struct HubTodoView<MusicBar: View, Controls: View>: View {
                         .animation(motion.feedback, value: restored)
                 }
                 .animation(dropMotion.feedback, value: targeted)
+        }
+    }
+
+    private func activateTask(_ task: HubTodo, isExpanded: Bool, selectable: [UUID]) {
+        let flags = NSApp.currentEvent?.modifierFlags ?? []
+        if selecting || !flags.intersection([.command, .shift]).isEmpty {
+            selectRow(task.id, in: selectable, extending: flags.contains(.shift))
+        } else {
+            closeComposer()
+            cancelRename()
+            selection.remember(task.id)
+            changeExpanded(isExpanded ? nil : task.id)
         }
     }
 
@@ -1535,12 +1580,16 @@ private struct HubTodoTagChip: View {
 @MainActor
 private struct HubTodoEditor: View {
     @ObservedObject var store: HubTodoStore
+    @ObservedObject var fileModel: HubModel
+    var isPresented: Bool
     let task: HubTodo
     let tags: [HubTodoTag]
     @Binding var focusedAttachment: HubTodoAttachment?
     let preview: (HubTodoAttachment) -> Void
     @State private var attachmentSelection = Set<UUID>()
     @State private var attachmentAnchor: UUID?
+    @State private var renamingAttachment: UUID?
+    @State private var pendingAttachmentTrash: [URL] = []
     @State private var note = ""
     @State private var showDate = false
     @State private var showNewTag = false
@@ -1580,6 +1629,48 @@ private struct HubTodoEditor: View {
             if showNewTag { newTagEditor.todoAttachmentControl() }
             Divider().opacity(0.28)
             attachments
+        }
+        .background(HubKeyMonitor { event in
+            guard isPresented, focusedAttachment != nil, !attachmentSelection.isEmpty,
+                  !HubFileDragState.isDragging, !HubWorkspaceDragState.isDragging else { return false }
+            let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
+            let files = task.attachments.filter { attachmentSelection.contains($0.id) }.compactMap { $0.resolve() }
+            if flags == .command && event.charactersIgnoringModifiers == "a" {
+                attachmentSelection = Set(task.attachments.map(\.id)); return true
+            }
+            if let action = HubClipboardShortcut.resolve(keyCode: event.keyCode, modifiers: flags) {
+                switch action {
+                case .copy: fileModel.copyFiles(files)
+                case .copyPaths: fileModel.copyPath(files)
+                case .paste: return false
+                }
+                return true
+            }
+            if flags.isEmpty && [36, 76].contains(event.keyCode) {
+                if attachmentSelection.count == 1 && files.count == 1 { renamingAttachment = attachmentSelection.first }
+                return true
+            }
+            if flags.isEmpty && event.keyCode == 49 {
+                NotificationCenter.default.post(name: Notification.Name("HubPreview"), object: nil, userInfo: ["urls": files]); return true
+            }
+            if let action = HubFinderAction.shortcut(keyCode: event.keyCode, modifiers: flags), !files.isEmpty {
+                fileModel.performFinderAction(action, urls: files); return true
+            }
+            if flags == .command && event.keyCode == 51 { pendingAttachmentTrash = files; return true }
+            if flags == .command && event.keyCode == 125 { files.forEach { NSWorkspace.shared.open($0) }; return true }
+            return false
+        })
+        .alert(L("移到废纸篓？"), isPresented: Binding(get: { !pendingAttachmentTrash.isEmpty }, set: { if !$0 { pendingAttachmentTrash = [] } })) {
+            Button(L("取消"), role: .cancel) { pendingAttachmentTrash = [] }
+            Button(L("移到废纸篓"), role: .destructive) {
+                let urls = pendingAttachmentTrash; pendingAttachmentTrash = []; fileModel.trashDraggedFiles(urls)
+            }
+        } message: { Text(L("将 \(pendingAttachmentTrash.count) 个项目移到系统废纸篓。可以在访达中恢复。")) }
+        .onChange(of: attachmentSelection) { ids in
+            if isPresented { store.clipboardAttachmentIDs = ids }
+        }
+        .onChange(of: isPresented) { active in
+            if !active { renamingAttachment = nil; attachmentSelection = []; attachmentAnchor = nil }
         }
         .onAppear { note = task.note }
         .onChange(of: task.note) { note = $0 }
@@ -1640,7 +1731,9 @@ private struct HubTodoEditor: View {
             if !task.attachments.isEmpty {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 158), alignment: .leading)], alignment: .leading, spacing: 5) {
                     ForEach(task.attachments) { attachment in
-                        HubTodoAttachmentTile(attachment: attachment,
+                        HubTodoAttachmentTile(attachment: attachment, fileModel: fileModel,
+                            renaming: Binding(get: { renamingAttachment == attachment.id }, set: { renamingAttachment = $0 ? attachment.id : nil }),
+                            onTrash: { pendingAttachmentTrash = selectedFiles(for: attachment) },
                             selected: attachmentSelection.contains(attachment.id),
                             selectedURLs: { selectedFiles(for: attachment) },
                             onSelect: {
@@ -1828,6 +1921,9 @@ private struct HubTodoDateEditor: View {
 @MainActor
 private struct HubTodoAttachmentTile: View {
     let attachment: HubTodoAttachment
+    @ObservedObject var fileModel: HubModel
+    @Binding var renaming: Bool
+    let onTrash: () -> Void
     let selected: Bool
     let selectedURLs: () -> [URL]
     let onSelect: () -> Void
@@ -1839,6 +1935,9 @@ private struct HubTodoAttachmentTile: View {
     @State private var url: URL?
     @State private var icon: NSImage?
     @State private var resolved = false
+    @State private var renameEntry: FileEntry?
+    @State private var extensionRename: String?
+    @State private var folderStyleEntry: FileEntry?
 
     var body: some View {
         HStack(spacing: 7) {
@@ -1848,6 +1947,14 @@ private struct HubTodoAttachmentTile: View {
             }.frame(width: 21, height: 21).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 1) {
                 Text(url?.lastPathComponent ?? attachment.name).lineLimit(1).truncationMode(.middle)
+                    .opacity(renaming ? 0 : 1)
+                    .overlay {
+                        if renaming, let entry = renameEntry {
+                            HubInlineFileNameEditor(name: entry.url.lastPathComponent, isDirectory: entry.isDirectory,
+                                isPackage: entry.isPackage, fontSize: 12,
+                                onCommit: { finishRename($0, entry: entry) }, onCancel: { renaming = false })
+                        }
+                    }
                 if resolved && url == nil { Text(L("文件不可用")).font(.caption2).foregroundStyle(.orange) }
             }
             Spacer(minLength: 0)
@@ -1857,10 +1964,10 @@ private struct HubTodoAttachmentTile: View {
         .background(selected ? Color.accentColor.opacity(0.17) : .primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 5))
         .contentShape(Rectangle())
         .overlay {
-            if let url {
+            if let url, !renaming {
                 HubFileDragBridge(entryURL: url, context: HubFileDragContext(workspaceID: HubShortcutItem.todo.dragID, directory: nil),
                     selectedURLs: selectedURLs, selectEntry: onSelect, onClick: onClick, onOpen: open)
-            } else {
+            } else if !renaming {
                 Color.clear.contentShape(Rectangle())
                     .onTapGesture { onClick(NSApp.currentEvent?.modifierFlags ?? []) }
             }
@@ -1871,20 +1978,53 @@ private struct HubTodoAttachmentTile: View {
         .accessibilityAction(named: L("打开"), open)
         .accessibilityAction(named: L("快速查看"), onPreview)
         .contextMenu {
-            Button(L("打开"), action: open).disabled(url == nil)
-            Button(L("快速查看"), action: onPreview).disabled(url == nil)
-            Button(L("在访达中显示")) {
-                guard let file = attachment.resolve() else { onUnavailable(); return }
-                NSWorkspace.shared.activateFileViewerSelecting([file])
-            }.disabled(url == nil)
+            HubTodoAttachmentMenu(model: fileModel, urls: selectedURLs(),
+                onRename: { onSelect(); renaming = true }, onTrash: onTrash,
+                onFolderStyle: { folderStyleEntry = $0 })
+            Divider()
             Button(L("重新关联文件…")) { HubWindowPresentation.performMenuAction(onRelink) }
             Divider()
             Button(L("移除附件"), role: .destructive, action: onRemove)
+        }
+        .onChange(of: renaming) { editing in
+            if editing {
+                guard let file = attachment.resolve() else { renaming = false; onUnavailable(); return }
+                renameEntry = FileEntry(url: file)
+            }
+        }
+        .sheet(item: $folderStyleEntry) { entry in
+            HubFolderStyleEditor(entry: entry) { label, icon in fileModel.performFinderAction(.folderStyle(label, icon), urls: [entry.url]) }
+        }
+        .alert(L("更改文件扩展名？"), isPresented: Binding(get: { extensionRename != nil }, set: { if !$0 { extensionRename = nil } })) {
+            Button(L("取消"), role: .cancel) { extensionRename = nil }
+            Button(L("保留原扩展名")) {
+                if let entry = renameEntry, let name = extensionRename {
+                    fileModel.rename(entry, to: HubFileNameEditing.keepingExtension(from: entry.url.lastPathComponent, in: name))
+                }
+                extensionRename = nil
+            }
+            Button(L("使用新名称")) {
+                if let entry = renameEntry, let name = extensionRename { fileModel.rename(entry, to: name) }
+                extensionRename = nil
+            }.keyboardShortcut(.defaultAction)
+        } message: { Text(L("更改扩展名可能导致原来的应用无法识别文件，不会转换文件格式。")) }
+        .onChange(of: fileModel.fileOperationsInProgress) { count in
+            if count == 0 { Task { await resolve() } }
         }
         .task(id: attachment) { await resolve() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             Task { await resolve() }
         }
+    }
+
+    private func finishRename(_ name: String, entry: FileEntry) {
+        renaming = false
+        guard name != entry.url.lastPathComponent else { return }
+        do { try HubFileOperations.validateName(name) }
+        catch { fileModel.errorMessage = error.localizedDescription; return }
+        if HubFileNameEditing.changesExtension(from: entry.url.lastPathComponent, to: name, isDirectory: entry.isDirectory, isPackage: entry.isPackage) {
+            extensionRename = name
+        } else { fileModel.rename(entry, to: name) }
     }
 
     private func open() {

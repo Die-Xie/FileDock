@@ -90,6 +90,8 @@ enum HubShortcutReorderGeometry {
 @MainActor struct HubShortcutReorderDropBridge: NSViewRepresentable {
     var frames: [UUID: CGRect]
     var domain: HubWorkspaceDragDomain = .shortcut
+    var vertical = false
+    var groups: [[UUID]] = []
     var enabled = true
     var dropBounds: [CGRect] = []
     var orderedIDs: [UUID] = []
@@ -104,6 +106,8 @@ enum HubShortcutReorderGeometry {
     func updateNSView(_ view: DestinationView, context: Context) {
         view.frames = frames
         view.domain = domain
+        view.vertical = vertical
+        view.groups = groups
         view.enabled = enabled
         view.dropBounds = dropBounds
         view.orderedIDs = orderedIDs
@@ -122,6 +126,8 @@ enum HubShortcutReorderGeometry {
         var domain: HubWorkspaceDragDomain = .shortcut {
             didSet { if oldValue != domain { clearInsertion(); updateRegistration() } }
         }
+        var vertical = false
+        var groups: [[UUID]] = []
         var enabled = true { didSet { if !enabled { clearInsertion() }; updateRegistration() } }
         var dropBounds: [CGRect] = [] { didSet { if oldValue != dropBounds { clearInsertion() } } }
         var orderedIDs: [UUID] = [] { didSet { if oldValue != orderedIDs { clearInsertion() } } }
@@ -154,12 +160,21 @@ enum HubShortcutReorderGeometry {
                 clearInsertion()
             }
         }
+        private func plan(at point: CGPoint, sourceID: UUID) -> HubShortcutReorderPlan? {
+            let order = groups.isEmpty ? orderedIDs : (groups.first { $0.contains(sourceID) } ?? [])
+            if !groups.isEmpty && order.isEmpty { return nil }
+            func swap(_ rect: CGRect) -> CGRect { CGRect(x: rect.minY, y: rect.minX, width: rect.height, height: rect.width) }
+            let bounds = self.bounds.intersection(visibleRect)
+            guard let result = HubShortcutReorderGeometry.plan(frames: vertical ? frames.mapValues(swap) : frames,
+                bounds: vertical ? swap(bounds) : bounds, point: vertical ? CGPoint(x: point.y, y: point.x) : point,
+                sourceID: sourceID, dropBounds: vertical ? dropBounds.map(swap) : dropBounds, orderedIDs: order) else { return nil }
+            return HubShortcutReorderPlan(targetID: result.targetID, after: result.after,
+                insertionIndex: result.insertionIndex, isNoOp: result.isNoOp, marker: vertical ? swap(result.marker) : result.marker)
+        }
         override func hitTest(_ point: NSPoint) -> NSView? {
             guard enabled, !isHiddenOrHasHiddenAncestor,
                   let active = HubWorkspaceDragState.current, active.domain == domain,
-                  HubShortcutReorderGeometry.plan(frames: frames, bounds: bounds.intersection(visibleRect),
-                      point: convert(point, from: superview), sourceID: active.workspaceID,
-                      dropBounds: dropBounds, orderedIDs: orderedIDs) != nil else { return nil }
+                  plan(at: convert(point, from: superview), sourceID: active.workspaceID) != nil else { return nil }
             return self
         }
 
@@ -170,9 +185,7 @@ enum HubShortcutReorderGeometry {
                   !source.isHiddenOrHasHiddenAncestor,
                   let payload = HubWorkspaceDragState.localPayload(source: source, pasteboard: sender.draggingPasteboard),
                   payload.domain == domain,
-                  let plan = HubShortcutReorderGeometry.plan(frames: frames, bounds: bounds.intersection(visibleRect),
-                      point: convert(sender.draggingLocation, from: nil), sourceID: payload.workspaceID,
-                      dropBounds: dropBounds, orderedIDs: orderedIDs) else { return nil }
+                  let plan = plan(at: convert(sender.draggingLocation, from: nil), sourceID: payload.workspaceID) else { return nil }
             return (payload, plan)
         }
         private func update(_ sender: NSDraggingInfo) -> NSDragOperation {
