@@ -115,13 +115,13 @@ private struct StagingColumn: LayoutValueKey {
 enum HubStagingSpace: Hashable { case browser }
 
 private struct StagingEdgeHighlight: View {
-    let edge: HubStagingPlacement.Edge
+    let destination: Int
     let movesColumn: Bool
     let tracks: HubStagingTracks
     let height: CGFloat
 
     var body: some View {
-        let column = edge == .left ? 0 : tracks.count - 1
+        let column = min(destination, tracks.count - 1)
         let outline = RoundedRectangle(cornerRadius: 15, style: .continuous)
         outline.fill(Color.accentColor.opacity(0.075))
             .overlay(outline.strokeBorder(Color.accentColor.opacity(0.85),
@@ -269,7 +269,7 @@ struct HubStagingBoard<Row: View>: View {
                     HubStagingColumnDividers(model: model, surface: surface, tracks: placement.tracks)
                     ZStack(alignment: .topLeading) {
                         if let edge {
-                            StagingEdgeHighlight(edge: edge.edge, movesColumn: edge.movesColumn,
+                            StagingEdgeHighlight(destination: edge.destination, movesColumn: edge.movesColumn,
                                                  tracks: HubStagingTracks(width: geometry.size.width - 2 * HubStagingPlacement.inset,
                                                                           cards: edge.slots.count, preference: edge.columns),
                                                  height: geometry.size.height)
@@ -292,7 +292,8 @@ struct HubStagingBoard<Row: View>: View {
 
     private func card(_ group: HubStagingGroup?, entries: [FileEntry], position: Int?, gridWidth: CGFloat?) -> some View {
         HubStagingCard(model: model, surface: surface,
-                       group: group, position: position, gridWidth: gridWidth, entries: entries, filtered: filtered,
+                       group: group, position: position, gridWidth: gridWidth, entries: entries,
+                       selection: model.cardSelection(group?.id), filtered: filtered,
                        edit: $edit, receive: receive, row: row, lightweight: lightweight, quickLook: quickLook)
     }
 }
@@ -307,6 +308,7 @@ private struct HubStagingCard<Row: View>: View {
     let position: Int?
     let gridWidth: CGFloat?
     let entries: [FileEntry]
+    let selection: HubModel.CardSelection
     let filtered: Bool
     @Binding var edit: HubStagingGroupEdit?
     let receive: (UUID?, [NSItemProvider]) -> Bool
@@ -358,7 +360,7 @@ private struct HubStagingCard<Row: View>: View {
         let width = min(240, max(62, (gridWidth ?? dropSize.width) * 0.38))
         let iconSize = min(76, width - 16, max(16, paneHeight - 44))
         return VStack(spacing: 6) {
-            if let entry = entries.first(where: { model.selectedIDs.contains($0.url) }) {
+            if let entry = selection.first {
                 Button { quickLook(entry.url) } label: {
                     HubFileIcon(entry: entry, size: 76, allowsThumbnail: !model.isCloudPlaceholder(entry),
                                 lightweight: lightweight)
@@ -380,9 +382,7 @@ private struct HubStagingCard<Row: View>: View {
     }
 
     private var compactRows: some View {
-        let selected = model.selectedIDs.isEmpty ? [] : entries.compactMap {
-            model.selectedIDs.contains($0.url) ? $0.url : nil
-        }
+        let selected = selection.urls
         return ScrollViewReader { proxy in
             ScrollView(.vertical, showsIndicators: model.settings.showScrollbar) {
                 fileRows
@@ -486,7 +486,7 @@ private struct HubStagingCard<Row: View>: View {
             Image(systemName: group == nil ? "tray.fill" : "rectangle.stack.fill")
                 .font(.system(size: 14)).foregroundStyle(tint)
             Text(title).font(.system(size: 13, weight: .semibold)).lineLimit(1).truncationMode(.middle).help(title)
-            let selected = model.selectedIDs.isEmpty ? 0 : entries.lazy.filter { model.selectedIDs.contains($0.url) }.count
+            let selected = selection.urls.count
             Text(selected == 0 ? "\(entries.count)" : "\(selected)/\(entries.count)")
                 .font(.system(size: 10, weight: .medium)).monospacedDigit()
                 .foregroundStyle(selected == 0 ? Color.secondary : Color.accentColor)
@@ -528,7 +528,7 @@ private struct HubStagingCard<Row: View>: View {
                 model.chooseStagingTransfer(copy: false, urls: urls)
             }
         }
-        if model.stagingWorkspace?.stagingSlots != nil {
+        if model.currentShelf?.stagingSlots != nil {
             Divider()
             HubMenuButton(L("自动排列"), systemImage: "rectangle.grid.2x2") { model.resetStagingArrangement() }
         }

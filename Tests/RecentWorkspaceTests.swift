@@ -131,6 +131,14 @@ import Foundation
         precondition(model.visibleEntries.map(\.url) == [alpha, zulu],
                      "Recent results must deduplicate local existing files and sort by latest use rather than name, size or modification time")
         precondition(!model.canReorderEntries && !model.isManualEntryOrder)
+        precondition(model.fileOrderURLs == [alpha, zulu])
+        precondition(model.lastUsedDate(for: child.appendingPathComponent("../alpha.txt")) == alphaRecord.lastUsed)
+        model.selectedIDs = [alpha]
+        precondition(model.selectedURLs == [alpha])
+        model.selectedIDs.insert(zulu)
+        precondition(model.selectedURLs == [alpha, zulu])
+        model.selectedIDs.removeAll()
+        precondition(model.selectedURLs.isEmpty)
         let alphaBefore = try Data(contentsOf: alpha)
         let zuluBefore = try Data(contentsOf: zulu)
         let contentBefore = try FileManager.default.contentsOfDirectory(atPath: directory.path).sorted()
@@ -154,6 +162,8 @@ import Foundation
         provider.emit([alphaRecord, HubRecentFile(url: zulu, lastUsed: Date(timeIntervalSince1970: 700))])
         precondition(model.visibleEntries.map(\.url) == [zulu, alpha],
                      "A new last-used date must reorder results even when path, size and modification time are unchanged")
+        precondition(model.fileOrderURLs == [zulu, alpha])
+        precondition(model.lastUsedDate(for: zulu) == Date(timeIntervalSince1970: 700))
         model.search = "alpha"
         precondition(model.visibleEntries.map(\.url) == [alpha], "The recent collection must support the existing name search")
         model.search = ""
@@ -175,6 +185,7 @@ import Foundation
         precondition(model.entries.count == 2 && model.entries.allSatisfy { !model.isCloudPlaceholder($0) },
                      "Equal-date duplicate records must prefer locally available data regardless of arrival order")
         provider.emit([], gathering: true)
+        precondition(model.lastUsedDate(for: alpha) == nil && model.fileOrderURLs.isEmpty)
         precondition(model.recentFilesLoading, "A gathering provider must expose its loading state")
         provider.emit([], message: "Fixture indexing message")
         precondition(!model.recentFilesLoading && model.recentFilesMessage == "Fixture indexing message")

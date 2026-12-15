@@ -100,7 +100,10 @@ private final class FolderReadGate: @unchecked Sendable {
         let folderEntry = FileEntry(url: c)
         precondition(model.folderURLsForDrag([c, child], including: folderEntry) == [c])
         precondition(model.folderURLsForDrag([root.appendingPathComponent("unknown")], including: folderEntry) == nil)
+        model.entries = [folderEntry, childEntry]
+        precondition(model.isFolderDropTarget(folderEntry.url) && !model.isFolderDropTarget(childEntry.url))
         model.entries = []
+        precondition(!model.isFolderDropTarget(folderEntry.url))
         precondition(!model.canOfferFolderWorkspaceDrop([child], knownFolderURLs: fileKinds),
             "Source file hints remain valid after spring navigation replaces the directory snapshot")
         precondition(model.canOfferFolderWorkspaceDrop([root.appendingPathComponent("not-read-during-hover")]),
@@ -205,8 +208,15 @@ private final class FolderReadGate: @unchecked Sendable {
                      "Only the new persistent bookmark may be serialized; old undo authorization remains RAM-only")
         precondition(model.canUndoFileDrop, "Creating another tab cannot discard the reference removal history")
         let newWorkspace = model.workspaces.first { $0.rootPath == folder.path }!
+        // Global undo restores tab removal and creation before the older reference.
         model.removeWorkspace(newWorkspace.id)
         model.selectWorkspace(reference.id)
+        for expected in [true, false] {
+            precondition(model.undoLastFileDrop())
+            try await wait { model.fileOperationsInProgress == 0 }
+            precondition(model.errorMessage == nil)
+            precondition(model.workspaces.contains { $0.id == newWorkspace.id } == expected)
+        }
         precondition(model.undoLastFileDrop())
         try await wait { model.fileOperationsInProgress == 0 }
         precondition(model.errorMessage == nil)

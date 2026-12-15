@@ -33,9 +33,7 @@ import SwiftUI
             Divider()
             Button(L("拷贝")) { model.copyFiles(urls) }
             Button(L("复制路径")) { model.copyPath(urls) }
-            if model.settings.resolvedStagingEnabled {
-                Button(L("添加到暂存区")) { model.stageFiles(urls) }.disabled(busy)
-            }
+            HubStageMenu(model: model, urls: urls).disabled(busy)
             Button(L("共享…")) { NotificationCenter.default.post(name: Notification.Name("HubShare"), object: nil, userInfo: ["urls": urls]) }.disabled(busy)
             if model.settings.resolvedAirDropEnabled {
                 Button("AirDrop…") { NotificationCenter.default.post(name: Notification.Name("HubAirDrop"), object: nil, userInfo: ["urls": urls]) }.disabled(busy)

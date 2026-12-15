@@ -241,6 +241,8 @@ import Foundation
         model.goForward()
         precondition(model.currentURL == child, "Forward should reenter the reference folder")
         model.goBack()
+        // Make this a real move even when folders-first already displays child first.
+        model.setManualEntryOrder(true)
         model.reorderReference(child, before: file)
         precondition(model.visibleEntries.first?.url == child)
         model.appendReferences([copied])

@@ -39,9 +39,10 @@ struct HubStagingPlacement {
         var columns: HubStagingColumns?
     }
 
-    enum Edge { case left, right }
+    enum Edge: Equatable { case left, between(Int), right }
     struct EdgeInsertion {
         let edge: Edge
+        let destination: Int
         let movesColumn: Bool
         let columns: HubStagingColumns
         let slots: [HubStagingSlot]
@@ -54,6 +55,15 @@ struct HubStagingPlacement {
               point.x >= viewport.minX, point.x <= viewport.maxX else { return nil }
         if point.x - viewport.minX <= (current == .left ? 34 : 26) { return .left }
         if viewport.maxX - point.x <= (current == .right ? 34 : 26) { return .right }
+        // Keep the toolbar available for dissolving a group. Track the
+        // original divider, with a wider exit threshold to avoid flicker.
+        guard point.y >= viewport.minY else { return nil }
+        let layout = tracks
+        for index in 1..<layout.count {
+            let center = viewport.minX + Self.inset + layout.offsets[index] - Self.gap / 2
+            let boundary = Edge.between(index)
+            if abs(point.x - center) <= (current == boundary ? 18 : 11) { return boundary }
+        }
         return nil
     }
 
@@ -79,15 +89,25 @@ struct HubStagingPlacement {
         }
         let movesColumn = !result.contains { $0.column == oldColumn }
         let count = current.count + (movesColumn ? 0 : 1)
-        let destination = edge == .left ? 0 : count - 1
+        let boundary: Int
+        switch edge {
+        case .left: boundary = 0
+        case .right: boundary = current.count
+        case .between(let index):
+            guard (1..<current.count).contains(index) else { return nil }
+            boundary = index
+        }
+        // The pointer refers to the original layout, before removing the source.
+        let destination = boundary - (movesColumn && oldColumn < boundary ? 1 : 0)
         guard count <= current.capacity, !movesColumn || destination != oldColumn else { return nil }
         for i in result.indices {
             guard let column = result[i].column else { return nil }
             let compact = column - (movesColumn && column > oldColumn ? 1 : 0)
-            result[i].column = compact + (edge == .left ? 1 : 0)
+            result[i].column = compact + (compact >= destination ? 1 : 0)
         }
         let added = HubStagingSlot(id: source.id, column: destination)
-        result.insert(added, at: edge == .left ? 0 : result.count)
+        let insertion = result.firstIndex { ($0.column ?? 0) > destination } ?? result.endIndex
+        result.insert(added, at: insertion)
         var columns = preference
         if !movesColumn {
             if columns.count == nil { columns.automaticBaseCount = current.count }
@@ -103,7 +123,7 @@ struct HubStagingPlacement {
                 }
             columns.widths.insert(weight, at: destination)
         }
-        return EdgeInsertion(edge: edge, movesColumn: movesColumn, columns: columns, slots: result)
+        return EdgeInsertion(edge: edge, destination: destination, movesColumn: movesColumn, columns: columns, slots: result)
     }
 
     /// Freeze the other visible cards in their current columns on a manual
@@ -415,17 +435,17 @@ struct HubStagingCardDragBridge: NSViewRepresentable {
                 edge = next
                 surface?.edgePreview = next.flatMap { placement.insertingColumn(at: $0, moving: press.slot) }
                 edgeHint = nil
-                if let next, surface?.edgePreview == nil, placement.tracks.count == placement.tracks.capacity {
-                    // A single card already at this edge has nowhere to move.
-                    // Avoid incorrectly asking the user to widen the panel.
+                if next != nil, surface?.edgePreview == nil {
                     let tracks = placement.tracks
-                    let outer = next == .left ? 0 : tracks.count - 1
-                    let atEdge = placement.slots.filter { slot in
-                        guard let frame = placement.cards[slot.id] else { return false }
-                        return placement.restingColumn(slot, frame: frame, tracks: tracks) == outer
-                    }
-                    if atEdge != [press.slot] {
-                        edgeHint = tracks.count == 6 ? L("最多显示 6 列") : L("加宽面板后可新增一列")
+                    if tracks.count == tracks.capacity, let source = placement.cards[press.slot.id] {
+                        let origin = placement.restingColumn(press.slot, frame: source, tracks: tracks)
+                        let splitting = placement.slots.contains { slot in
+                            guard slot != press.slot, let frame = placement.cards[slot.id] else { return false }
+                            return placement.restingColumn(slot, frame: frame, tracks: tracks) == origin
+                        }
+                        if splitting {
+                            edgeHint = tracks.count == 6 ? L("最多显示 6 列") : L("加宽面板后可新增一列")
+                        }
                     }
                 }
             }

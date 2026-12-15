@@ -125,6 +125,20 @@ import UniformTypeIdentifiers
         let c = URL(fileURLWithPath: "/native-drop/C.txt")
         let content = CGRect(x: 0, y: 50, width: 600, height: 300)
         let cells = [a: CGRect(x: 10, y: 60, width: 90, height: 100), b: CGRect(x: 110, y: 60, width: 90, height: 100), c: CGRect(x: 210, y: 60, width: 90, height: 100)]
+        let gap = CGPoint(x: 105, y: 100)
+        precondition(HubFileInsertionSlot.nearestItem(at: gap, frames: cells, content: content, candidates: [b, a]) == b)
+        let offscreen = (0..<30).map { URL(fileURLWithPath: "/native-drop/offscreen-\($0)") }
+        let sparse = offscreen + [b, a]
+        precondition(HubFileInsertionSlot.nearestItem(at: gap, frames: cells, content: content, candidates: sparse) == b)
+        let overC = CGPoint(x: 225, y: 100)
+        precondition(HubFileInsertionSlot.nearestItem(at: overC, frames: cells, content: content, candidates: sparse) == b)
+        precondition(HubFileInsertionSlot.nearestItem(at: overC, frames: cells, content: content, candidates: sparse + [c]) == c)
+        let slice = [a, b, c].dropFirst().lazy.map { $0 }
+        let skip = HubFileInsertionSlot.resolve(at: CGPoint(x: 195, y: 100), frames: cells, order: slice,
+                                               content: content, horizontal: false, excluding: [c])
+        precondition(skip != nil && skip?.before == nil)
+        precondition(HubFileInsertionSlot.resolve(at: gap, frames: cells, order: slice, content: content,
+                                                   horizontal: false, excluding: [b, c]) == nil)
         let beforeB = HubFileInsertionSlot.resolve(at: CGPoint(x: 115, y: 100), frames: cells, order: [a, b, c], content: content, horizontal: false)!
         precondition(beforeB.before == b && beforeB.rect.width == 2)
         let afterB = HubFileInsertionSlot.resolve(at: CGPoint(x: 195, y: 100), frames: cells, order: [a, b, c], content: content, horizontal: false)!

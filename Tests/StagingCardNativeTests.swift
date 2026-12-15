@@ -802,7 +802,7 @@ import SwiftUI
 
         // A card dragged to the outer edge creates a new column only on
         // release. The same gesture must leave both old columns in order.
-        func verifyEdgeColumn(onLeft: Bool) throws {
+        func verifyEdgeColumn(onLeft: Bool, interior: Bool = false) throws {
             window.setContentSize(NSSize(width: 760, height: 710))
             precondition(model.setStagingColumns(.init(), redistribute: true))
             model.resetStagingArrangement()
@@ -811,7 +811,7 @@ import SwiftUI
             let beforeWrites = model.configurationWriteCount
             let controls = descendants(host).compactMap { $0 as? HubStagingColumnGrip.GripView }
             let surface = controls.first { $0.dividerIndex == 0 }!.surface!
-            precondition(surface.placement?.tracks.capacity == 3)
+            precondition(surface.placement?.tracks.capacity == 4)
             func framesInOriginalOrder() -> [CGRect] {
                 slots.map { slot in
                     let url = model.visibleStagingBuckets[slot.id]!.first!.url
@@ -823,7 +823,9 @@ import SwiftUI
             precondition(slots.count == 6 && slots[0].id == nil && before[0].maxX < before[1].minX)
             precondition(before.allSatisfy { abs($0.midX - before[0].midX) < 2 || abs($0.midX - before[1].midX) < 2 })
             let source = CGPoint(x: before[0].minX + 60, y: before[0].minY + 18)
-            let edge = CGPoint(x: onLeft ? router.bounds.minX + 8 : router.bounds.maxX - 8, y: router.bounds.midY)
+            let divider = (before[0].maxX + before[1].minX) / 2
+            let edge = CGPoint(x: interior ? divider : (onLeft ? router.bounds.minX + 8 : router.bounds.maxX - 8),
+                               y: router.bounds.midY)
             let point = host.superview!.convert(source, from: router)
             guard let grip = host.hitTest(point) as? HubStagingCardDragBridge.HandleView else {
                 preconditionFailure("The ungrouped header must remain draggable after a window resize")
@@ -836,7 +838,7 @@ import SwiftUI
                 grip.mouseDown(with: mouse(.leftMouseDown, at: source))
                 grip.mouseDragged(with: mouse(.leftMouseDragged, at: edge))
                 settle(host)
-                precondition(surface.edgePreview?.edge == (onLeft ? .left : .right))
+                precondition(surface.edgePreview?.edge == (interior ? .between(1) : (onLeft ? .left : .right)))
                 precondition(surface.edgePreview?.columns.count == 3)
                 checkUnchanged()
             }
@@ -846,7 +848,7 @@ import SwiftUI
             precondition(boardTop < 125, "Staging must not reserve a second toolbar row")
             let toolbarEdge = CGPoint(x: edge.x, y: boardTop - 23)
             grip.mouseDragged(with: mouse(.leftMouseDragged, at: toolbarEdge))
-            precondition(surface.edgePreview?.columns.count == 3, "The margins beside the search field also accept cards")
+            precondition(surface.edgePreview?.columns.count == (interior ? nil : 3), "The margins beside the search field also accept cards")
             grip.mouseDragged(with: mouse(.leftMouseDragged, at: CGPoint(x: edge.x, y: -1)))
             precondition(surface.edgePreview == nil, "Leaving the panel must cancel the preview")
             grip.mouseDragged(with: mouse(.leftMouseDragged, at: edge))
@@ -878,7 +880,11 @@ import SwiftUI
             let others = after.dropFirst()
             let columns = [others.map(\.midX).min()!, others.map(\.midX).max()!]
             precondition(columns[1] - columns[0] > 100)
-            precondition(onLeft ? after[0].maxX < others.map(\.minX).min()! : after[0].minX > others.map(\.maxX).max()!)
+            if interior {
+                precondition(after[0].minX > columns[0] && after[0].maxX < columns[1])
+            } else {
+                precondition(onLeft ? after[0].maxX < others.map(\.minX).min()! : after[0].minX > others.map(\.maxX).max()!)
+            }
             for oldColumn in 0...1 {
                 let peers = before.indices.dropFirst().filter { abs(before[$0].midX - before[oldColumn].midX) < 2 }
                 precondition(!peers.isEmpty && peers.allSatisfy { abs(after[$0].midX - columns[oldColumn]) < 2 })
@@ -893,9 +899,10 @@ import SwiftUI
             let full = model.stagingSlots
             let outerHeader = CGPoint(x: after[0].minX + 60, y: after[0].minY + 18)
             grip.mouseDown(with: mouse(.leftMouseDown, at: outerHeader))
-            grip.mouseDragged(with: mouse(.leftMouseDragged, at: edge))
+            let sameEdge = interior ? CGPoint(x: after[0].minX - 6, y: edge.y) : edge
+            grip.mouseDragged(with: mouse(.leftMouseDragged, at: sameEdge))
             precondition(surface.edgePreview == nil)
-            grip.mouseUp(with: mouse(.leftMouseUp, at: edge))
+            grip.mouseUp(with: mouse(.leftMouseUp, at: sameEdge))
             precondition(model.stagingSlots == full && model.configurationWriteCount == beforeWrites + 1,
                          "Dragging a single-card column to its own edge must be a no-op")
 
@@ -930,7 +937,7 @@ import SwiftUI
 
             grip.mouseDown(with: mouse(.leftMouseDown, at: outerHeader))
             if onLeft {
-                // At capacity an occupied column can still change sides. Move
+                // An occupied column can still change sides. Move
                 // back inside before releasing to exercise normal targeting.
                 let opposite = CGPoint(x: router.bounds.maxX - 8, y: edge.y)
                 grip.mouseDragged(with: mouse(.leftMouseDragged, at: opposite))
@@ -955,6 +962,22 @@ import SwiftUI
         }
         try verifyEdgeColumn(onLeft: true)
         try verifyEdgeColumn(onLeft: false)
+        try verifyEdgeColumn(onLeft: false, interior: true)
+        let fixedContents = model.fixedStagedURLs
+        let independent = model.addStagingTab(named: "Independent")!
+        let uniqueFile = try document("Independent.txt")
+        precondition(model.stageFiles([uniqueFile]))
+        settle(host)
+        _ = row(uniqueFile)
+        precondition(model.visibleEntries.map(\.url) == [uniqueFile.standardizedFileURL])
+        model.openStagingWorkspace()
+        settle(host)
+        precondition(model.isFixedStagingSelected && model.stagedURLs == fixedContents)
+        precondition(!descendants(host).compactMap { $0 as? HubFileDragBridge.FileDragView }
+            .contains { $0.entryURL == uniqueFile && !$0.visibleRect.isEmpty })
+        model.selectWorkspace(independent.id)
+        settle(host)
+        _ = row(uniqueFile)
         verifyStackPositions()
         precondition(model.errorMessage == nil)
         print("PASS: legacy rows, safe drops, navigation, card views, masonry, inner scrolling, new groups, card dragging, resizing, edge splits and merges")
@@ -974,6 +997,24 @@ import SwiftUI
         precondition(movedColumn.slots.filter { $0.column == 0 }.map(\.id) == [two.id, three.id] &&
                      movedColumn.slots.filter { $0.column == 1 }.map(\.id) == [one.id],
                      "Moving the sole card carries its column width without taking another card from its neighbours")
+        let center = CGPoint(x: 410, y: 110)
+        precondition(example.edge(at: center, above: 45) == .between(1))
+        precondition(example.insertingColumn(at: .between(1), moving: one) == nil)
+        let inner = example.insertingColumn(at: .between(1), moving: two)!
+        precondition(inner.columns.widths == [390, 360, 330] && inner.slots.map(\.column) == [0, 1, 2])
+        let four = HubStagingSlot(id: UUID(), column: 1)
+        let board = HubStagingPlacement(viewport: example.viewport,
+            cards: [nil: .zero, two.id: .zero, three.id: .zero, four.id: .zero],
+            slots: inner.slots + [four], preference: inner.columns)
+        for i in 1...2 {
+            let point = CGPoint(x: 14 + board.tracks.offsets[i] - 6, y: 270)
+            precondition(board.edge(at: point, above: 45) == .between(i))
+            let inserted = board.insertingColumn(at: .between(i), moving: four)!
+            precondition(inserted.destination == i && inserted.columns.count == 4 && inserted.slots[i].id == four.id)
+            precondition(inserted.slots.filter { $0.id != four.id }.map(\.id) == inner.slots.map(\.id))
+        }
+        let shifted = board.insertingColumn(at: .between(2), moving: inner.slots[0])!
+        precondition(shifted.destination == 1 && shifted.movesColumn && shifted.columns.widths == [360, 390, 330])
         let rightSplit = example.insertingColumn(at: .right, moving: two)!
         precondition(rightSplit.slots.map(\.column) == [0, 1, 2] && rightSplit.columns.widths == [390, 330, 360])
         // Restore a top or bottom card from either edge. The tall left card

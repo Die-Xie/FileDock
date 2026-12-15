@@ -9,6 +9,7 @@ import AppKit
         defer { try? fm.removeItem(at: root) }
         let files = ["A", "B", "C", "D"].map { root.appendingPathComponent($0 + ".txt").standardizedFileURL }
         for file in files { try Data(file.lastPathComponent.utf8).write(to: file) }
+        try await stagingTabs(storage: root.appendingPathComponent("tabs.json"), files: files)
         try await emptyCards(storage: root.appendingPathComponent("empty.json"), files: files)
         try await cardArrangement(storage: root.appendingPathComponent("arrangement.json"), files: files)
         try await columnPreferences(storage: root.appendingPathComponent("columns.json"), files: files)
@@ -54,7 +55,15 @@ import AppKit
         precondition(!model.groupingActive && model.visibleEntries.map(\.url) == [files[0], files[2], files[3], files[1]])
         precondition(model.visibleStagingBuckets[nil]?.map(\.url) == [files[0], files[2]])
         precondition(model.visibleStagingBuckets[first]?.map(\.url) == [files[3]])
+        model.selectedIDs = Set(files)
+        precondition(model.cardSelection(nil).urls == [files[0], files[2]])
+        precondition(model.cardSelection(first).first?.url == files[3])
+        model.selectedIDs.remove(files[0])
+        precondition(model.cardSelection(nil).first?.url == files[2])
         model.search = "B.txt"
+        precondition(model.cardSelection(first).urls.isEmpty)
+        model.selectedIDs = Set(files)
+        precondition(model.cardSelection(first).first == nil && model.cardSelection(second).urls == [files[1]])
         precondition(model.visibleEntries.map(\.url) == [files[1]])
         precondition(model.visibleStagingBuckets[first] == nil && model.visibleStagingBuckets[nil]?.isEmpty == true)
         model.search = ""
@@ -423,6 +432,68 @@ import AppKit
         precondition(model.undoLastFileDrop() && model.errorMessage != nil && model.stagingGroups.first?.name == "Concurrent edit",
                      "A stale undo must never replace newer card metadata")
         print("PASS: malformed card identities, stale paths and conflicting undo snapshots are handled safely")
+    }
+
+    @MainActor private static func stagingTabs(storage: URL, files: [URL]) async throws {
+        let model = makeTestModel(storageURL: storage)
+        model.openStagingWorkspace()
+        let pinned = model.stagingWorkspace!.id
+        let fixedGroup = model.createStagingGroup(named: "Shared", urls: [files[0]])!
+        let a = model.addStagingTab(named: " A ")!
+        precondition(model.isStagingRoot && model.stagedURLs.isEmpty && a.name == "A")
+        let group = model.createStagingGroup(named: "Shared", urls: [files[0], files[1]])!
+        let layout = HubStagingColumns(count: 2, widths: [3, 2])
+        precondition(model.setStagingColumns(layout))
+        let b = model.addStagingTab(named: "B")!
+        precondition(model.currentShelf?.id == b.id && model.stagingColumns != layout && model.stagingGroups.isEmpty)
+        precondition(model.stagingGroupID(for: files[0]) == nil)
+        precondition(model.stageFiles([files[0]]))
+        precondition(model.stageOnFixedShelf([files[2]]))
+        precondition(model.fixedStagedURLs == [files[0], files[2]] && model.stagedURLs == [files[0]])
+        precondition(model.stageFiles([files[3]], in: group, on: a.id))
+        precondition(model.acceptFileDrop([files[2]], workspaceID: a.id, directory: nil, copy: false))
+        precondition(model.createDroppedCard([files[2]], on: a.id))
+        precondition(model.stagedURLs == [files[0]] && model.selectedWorkspaceID == b.id)
+        model.setStagingEnabled(false)
+        precondition(model.selectedWorkspaceID == b.id && model.stageFiles([files[1]]))
+        precondition(!model.stageOnFixedShelf([files[1]]))
+        model.selectWorkspace(a.id)
+        precondition(model.stagingGroups.count == 2 && model.stagingGroupID(for: files[3]) == group)
+        precondition(model.stagingColumns == layout && !model.isFixedStagingSelected)
+        precondition(model.setStagingColumns(.init(count: 1)))
+        model.selectWorkspace(b.id)
+        try await step(model)
+        precondition(model.workspaces.first { $0.id == a.id }?.stagingColumns == layout)
+        var edit = a
+        edit.name = "Design"
+        edit.symbol = "heart"
+        model.updateWorkspace(edit)
+        model.setWorkspaceIconOnly(id: a.id, enabled: true)
+        model.reorderWorkspace(b.id, before: a.id)
+        model.save()
+        let restored = makeTestModel(storageURL: storage)
+        let tabs = restored.tabWorkspaces.filter(\.isStagingTab)
+        precondition(tabs.map(\.id) == [b.id, a.id] && tabs[1].name == "Design" && tabs[1].iconOnly == true)
+        restored.selectWorkspace(a.id)
+        precondition(restored.stagingColumns == layout && restored.stagingGroupID(for: files[0]) == group)
+        restored.removeWorkspace(a.id)
+        precondition(!restored.stageFiles([files[3]], in: nil, on: a.id))
+        try await step(restored)
+        precondition(restored.selectedWorkspaceID == a.id && restored.stagingGroupID(for: files[0]) == group)
+        restored.setStagingEnabled(true)
+        restored.openStagingWorkspace()
+        precondition(restored.isFixedStagingSelected && restored.stagingWorkspace?.id == pinned)
+        precondition(restored.stagingGroupID(for: files[0]) == fixedGroup)
+        restored.selectWorkspace(b.id)
+        restored.clearFixedShelf()
+        precondition(restored.fixedStagedURLs.isEmpty && restored.stagedURLs == [files[0], files[1]])
+        let destination = storage.deletingLastPathComponent().appendingPathComponent("Export", isDirectory: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        let copied = try await restored.transferStagedFiles([files[0]], to: destination, copy: true, from: a.id)
+        precondition(copied.count == 1 && restored.stagedURLs == [files[0], files[1]])
+        restored.selectWorkspace(a.id)
+        precondition(!restored.stagedURLs.contains(files[0]) && restored.stagedURLs.contains(files[1]))
+        precondition(files.allSatisfy { FileManager.default.fileExists(atPath: $0.path) })
     }
 
     @MainActor private static func step(_ model: HubModel, redo: Bool = false) async throws {

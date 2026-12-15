@@ -4,7 +4,8 @@ import SwiftUI
 /// One geometry calculation for layout, resize handles, and both kinds of drop.
 /// Width excludes the outer padding. All offsets start at the first card.
 struct HubStagingTracks {
-    static let minimum: CGFloat = 190
+    static let minimum: CGFloat = 168
+    private let resizeMinimum: CGFloat
     static let gap: CGFloat = 12
     let capacity: Int
     let widths: [CGFloat]
@@ -18,6 +19,9 @@ struct HubStagingTracks {
         let automatic = min(cards, Int(min(6, (available + Self.gap) / (268 + Self.gap))))
         let count = max(1, min(cap, preference.count ?? automatic))
         let total = max(0, available - CGFloat(count - 1) * Self.gap)
+        // Keep the usual 190 pt resize limit whenever it fits. Only
+        // explicit dense layouts need the compact minimum.
+        resizeMinimum = total >= CGFloat(count) * 190 ? 190 : Self.minimum
         var sizes = Array(repeating: total / CGFloat(count), count: count)
         if count > 1, preference.widths.count == count {
             // Clamp only the columns which no longer fit their saved proportion.
@@ -29,10 +33,10 @@ struct HubStagingTracks {
                 let unit = remaining / weights.reduce(0, +)
                 var clamped = false
                 for (i, weight) in zip(pending, weights) {
-                    sizes[i] = max(Self.minimum, weight * unit)
-                    if weight * unit < Self.minimum {
+                    sizes[i] = max(resizeMinimum, weight * unit)
+                    if weight * unit < resizeMinimum {
                         pending.removeAll { $0 == i }
-                        remaining -= Self.minimum
+                        remaining -= resizeMinimum
                         clamped = true
                     }
                 }
@@ -54,7 +58,7 @@ struct HubStagingTracks {
 
     func resize(at i: Int, by delta: CGFloat) -> [Double] {
         var sizes = widths
-        let shift = min(sizes[i + 1] - Self.minimum, max(Self.minimum - sizes[i], delta))
+        let shift = min(sizes[i + 1] - resizeMinimum, max(resizeMinimum - sizes[i], delta))
         sizes[i] += shift
         sizes[i + 1] -= shift
         let sum = sizes.reduce(0, +)

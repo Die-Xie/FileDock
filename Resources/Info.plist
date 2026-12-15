@@ -20,9 +20,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.40.18</string>
+	<string>2.0.0</string>
 	<key>CFBundleVersion</key>
-	<string>134</string>
+	<string>137</string>
 	<key>NSHumanReadableCopyright</key>
 	<string>Copyright © 2026 Diexie.</string>
 	<key>CFBundleIconFile</key>

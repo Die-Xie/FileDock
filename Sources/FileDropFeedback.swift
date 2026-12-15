@@ -189,12 +189,12 @@ struct HubFileInsertionSlot {
 
     /// Resolve positions between visible items, including gaps and the tail.
     /// Excluding the dragged group keeps its old cells from becoming targets.
-    static func resolve(at point: CGPoint, frames: [URL: CGRect], order: [URL],
-                        content: CGRect, horizontal: Bool, excluding: Set<URL> = []) -> Self? {
-        guard let url = nearestItem(at: point, frames: frames, content: content, candidates: order, excluding: excluding),
-              let frame = frames[url], let index = order.firstIndex(of: url) else { return nil }
+    static func resolve<Order: RandomAccessCollection>(at point: CGPoint, frames: [URL: CGRect], order: Order,
+                        content: CGRect, horizontal: Bool, excluding: Set<URL> = []) -> Self? where Order.Element == URL {
+        guard let (index, frame) = nearest(at: point, frames: frames, content: content,
+                                           candidates: order, excluding: excluding) else { return nil }
         let after = horizontal ? point.y >= frame.midY : point.x >= frame.midX
-        let before = after ? order.dropFirst(index + 1).first(where: { !excluding.contains($0) }) : url
+        let before = after ? order[order.index(after: index)...].first(where: { !excluding.contains($0) }) : order[index]
         let marker: CGRect
         if horizontal {
             let y = min(max(after ? frame.maxY : frame.minY, content.minY + 1), content.maxY - 1)
@@ -210,10 +210,45 @@ struct HubFileInsertionSlot {
 
     static func nearestItem(at point: CGPoint, frames: [URL: CGRect], content: CGRect,
                             candidates: [URL], excluding: Set<URL> = []) -> URL? {
-        candidates.filter { url in
-            guard !excluding.contains(url), let frame = frames[url] else { return false }
-            return !frame.intersection(content).isEmpty
-        }.min { distance(point, to: frames[$0]!) < distance(point, to: frames[$1]!) }
+        nearest(at: point, frames: frames, content: content, candidates: candidates, excluding: excluding)
+            .map { candidates[$0.0] }
+    }
+
+    // Resolve once in display order. Equal distances keep the earlier cell,
+    // and a direct hit cannot be beaten by any remaining candidate.
+    private static func nearest<Order: RandomAccessCollection>(at point: CGPoint, frames: [URL: CGRect],
+        content: CGRect, candidates: Order, excluding: Set<URL>) -> (Order.Index, CGRect)? where Order.Element == URL {
+        // Lazy views expose only a small window of a large directory.
+        // Use its nearest frame when unambiguous and in this group.
+        if frames.count < candidates.count / 4 {
+            var closest: (URL, CGRect)?
+            var minimum = CGFloat.infinity
+            for (url, frame) in frames where !excluding.contains(url) && !frame.intersection(content).isEmpty {
+                let score = distance(point, to: frame)
+                if score < minimum {
+                    minimum = score
+                    closest = (url, frame)
+                } else if score == minimum {
+                    closest = nil
+                }
+            }
+            if let (url, frame) = closest, let index = candidates.firstIndex(of: url) {
+                return (index, frame)
+            }
+        }
+        var best: (Order.Index, CGRect)?
+        var bestDistance = CGFloat.infinity
+        for index in candidates.indices {
+            let url = candidates[index]
+            guard let frame = frames[url], !excluding.contains(url), !frame.intersection(content).isEmpty else { continue }
+            let score = distance(point, to: frame)
+            if score == 0 { return (index, frame) }
+            if score < bestDistance {
+                bestDistance = score
+                best = (index, frame)
+            }
+        }
+        return best
     }
     private static func distance(_ point: CGPoint, to rect: CGRect) -> CGFloat {
         let dx = max(rect.minX - point.x, 0, point.x - rect.maxX)

@@ -4,6 +4,10 @@ import Foundation
 
 enum HubLocalizationCatalog {
     static let english: [String: String] = [
+        "固定暂存区": "Pinned Staging",
+        "新建暂存区…": "New Staging Tab…",
+        "新建暂存区": "New Staging Tab",
+        "独立的卡片和分组，只保存文件引用。": "This tab has its own cards and groups. Only file references are stored.",
         "请输入 1 至 80 个字符的分组名称。": "Enter a group name between 1 and 80 characters.",
         "已有同名分组，请换个名称。": "This group name is already in use.",
         "暂存区最多可创建 200 个分组。": "Staging can hold up to 200 groups.",

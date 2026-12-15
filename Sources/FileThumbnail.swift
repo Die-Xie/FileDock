@@ -14,6 +14,8 @@ import QuickLookThumbnailing
 
     var body: some View {
         let _ = iconRevision
+        let assetKey = HubThumbnailLoader.key(for: entry, size: size)
+        let requestKey = assetKey + "|thumbnail:\(allowsThumbnail)|deferred:\(lightweight)"
         Image(nsImage: loader.image ?? HubThumbnailLoader.cached(for: assetKey, eligible: allowsThumbnail) ?? entry.icon)
             .resizable().scaledToFit().frame(width: size, height: size)
             .opacity(entry.exists ? 1 : 0.4)
@@ -25,8 +27,6 @@ import QuickLookThumbnailing
             }
             .onDisappear { loader.cancel() }
     }
-    private var assetKey: String { HubThumbnailLoader.key(for: entry, size: size) }
-    private var requestKey: String { assetKey + "|thumbnail:\(allowsThumbnail)|deferred:\(lightweight)" }
 }
 
 @MainActor final class HubThumbnailLoader: ObservableObject {

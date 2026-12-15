@@ -175,6 +175,18 @@ private final class ClipboardGate: @unchecked Sendable {
         model.pasteFiles(from: board, store: store)
         precondition(!HubImportActivity.isBusy && model.errorMessage != nil)
 
+        // A paste must stay on the originating card even if another shelf opens immediately.
+        let shelves = makeTestModel(storageURL: store.rootURL.deletingLastPathComponent().appendingPathComponent("shelves.json"))
+        let original = shelves.addStagingTab(named: "Original")!
+        let card = shelves.createStagingGroup(named: "Images", urls: [svg])!
+        write([screenshot()], to: board)
+        shelves.pasteFiles(from: board, store: store, staging: .group(card))
+        shelves.openStagingWorkspace()
+        try await idle(shelves)
+        precondition(shelves.isFixedStagingSelected && shelves.stagedURLs.isEmpty)
+        shelves.selectWorkspace(original.id)
+        precondition(shelves.stagedURLs.count == 2 && shelves.stagedURLs.allSatisfy { shelves.stagingGroupID(for: $0) == card })
+
         // A changed clipboard rejects the entire read, including otherwise valid
         // earlier items. A timed-out reader cannot add imports on its late return.
         write([svg as NSURL], to: board)

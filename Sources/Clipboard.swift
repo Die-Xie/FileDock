@@ -156,7 +156,7 @@ enum HubStagingDestination {
     var canPasteFiles: Bool {
         guard let workspace = selectedWorkspace, workspace.mode != .recents,
               currentURL != nil || workspace.mode == .references else { return false }
-        return !isStagingRoot || (settings.resolvedStagingEnabled && !stagingTransferInProgress)
+        return !isStagingRoot || (stagingAvailable && !stagingTransferInProgress)
     }
 
     func pasteFiles(copy: Bool = true, from pasteboard: NSPasteboard = .general,
@@ -166,8 +166,8 @@ enum HubStagingDestination {
         let workspaceID = selectedWorkspaceID, directory = currentURL
         func deliver(_ model: HubModel, _ urls: [URL], copy: Bool) -> Bool {
             if case .group(let id) = staging {
-                guard directory == nil, let workspaceID, model.stagingWorkspace?.id == workspaceID else { return false }
-                return model.stageFiles(urls, in: id)
+                guard directory == nil, let workspaceID else { return false }
+                return model.stageFiles(urls, in: id, on: workspaceID)
             }
             return model.acceptFileDrop(urls, workspaceID: workspaceID, directory: directory, copy: copy)
         }
