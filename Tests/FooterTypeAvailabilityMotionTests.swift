@@ -170,6 +170,10 @@ private struct TypeAvailabilityFixture: View {
         precondition(state.anchors[.more] != nil && state.anchors[.clear] != nil && state.anchors[.type("ext:md")] == nil,
                      "Only the visible compact candidate advertises controls")
         precondition(descendants(host).compactMap { $0 as? HubSelectionPlate.PlateView }.count == 1)
+        state.width = 28
+        try await settle(host)
+        precondition(state.anchors.count == 1 && state.anchors[.more]?.minX ?? -1 >= 0,
+                     "At minimum width only the type menu fits, without overlapping the color bar")
         state.width = 400
         try await settle(host)
         precondition(onlySurface(host) === surface)

@@ -37,7 +37,7 @@ struct HubMenuButton: View {
                         model.acceptFileDrop(urls, workspaceID: tab.id, directory: nil, copy: false)
                     }
                 }
-            } label: { Label(L("添加到暂存区"), systemImage: "tray.and.arrow.down") }
+            } label: { Label(L("添加到暂存区或项目"), systemImage: "tray.and.arrow.down") }
         } else if fixed {
             HubMenuButton(L("添加到暂存区"), systemImage: "tray.and.arrow.down") { model.stageOnFixedShelf(urls) }
         }
@@ -150,16 +150,29 @@ struct HubView: View {
     @State private var newFolder = false
     @State private var folderName = L("新建文件夹")
     @State private var pendingTrash: [URL] = []
+    private struct Removal: Identifiable {
+        let id: UUID
+        let urls: [URL]
+    }
+    @State private var pendingRemoval: Removal?
     @State private var dropTargeted = false
     @State private var stagingDropTargeted = false
     @State private var stagingEdit: HubStagingGroupEdit?
-    @State private var stagingReveal: UUID?
+    @State private var stagingReveal: HubStagingReveal?
+    @State private var searchingWorkspaces = false
+    @State private var linkedTodoURLs: [URL] = []
+    @State private var chosenSearchTarget: HubSearchTarget?
+    @State private var pendingSearchFile: HubSearchFile?
+    @State private var removingProject: Workspace?
     @State private var stagingSurface = HubStagingSurface()
+    @State private var stagingFolds: [UUID: HubStagingFolds] = [:]
     @State private var stagingProviderFeedback: HubFileDropFeedback?
     @State private var airDropTargeted = false
     @State private var showsAirDropHint = false
     @State private var fileDropTarget: URL?
     @State private var fileDropFeedback: HubFileDropFeedback?
+    @State private var todoScroll = HubTodoScrollPosition()
+    @State private var fileDragScroll = HubFileDragScroll()
     @State private var todoDropTarget = HubTodoDropTarget.idle
     @State private var nativeColorDropHint: (label: HubFinderLabel, text: String)?
     @State private var contentDropSize: CGSize = .zero
@@ -187,13 +200,18 @@ struct HubView: View {
                     !presentation.surfaceAnimating && !presentation.windowResizing && !presentation.layoutChanging,
                     speed: model.settings.resolvedAnimationSpeed)
                 HubTodoView(store: todos, fileModel: model, isPresented: presentation.previewVisible, dropTarget: todoDropTarget,
-                            dropMotion: dropMotion, hoverDelay: model.settings.switchDelay,
+                            scrollPosition: todoScroll, dropMotion: dropMotion, hoverDelay: model.settings.switchDelay,
                             hoverEnabled: model.settings.resolvedHoverSwitchingEnabled &&
                                 !presentation.defersFileRendering && !presentation.windowResizing && !workspaceReordering,
                             musicBar: { bottomMusicBar }) {
                     iconButton("arrow.clockwise", L("刷新")) { todos.reload() }
                     windowControls
                 }
+                .environment(\.hubRevealLinkedFile, { id, url in
+                    guard model.isTodoWorkspace else { return }
+                    prepareWorkspaceHover()
+                    navigateToTarget(.file(workspace: id, url: url))
+                })
                 .modifier(HubContentRevealModifier(enabled: interfaceMotion.enabled,
                     speed: model.settings.resolvedAnimationSpeed, revealsOnAppear: true))
             } else {
@@ -270,6 +288,7 @@ struct HubView: View {
             showsAirDropHint = false
         }
         .onReceive(NotificationCenter.default.publisher(for: hubFileDragDidEnd)) { _ in
+            fileDragScroll.stop()
             presentation.setFileDragActive(false)
             workspaceSpringLoader.cancel()
             fileDropTarget = nil
@@ -320,8 +339,9 @@ struct HubView: View {
         .onChange(of: model.selectedWorkspaceID) { _ in
             renameEntry = nil
             stagingProviderFeedback = nil
-            stagingReveal = nil
+            if stagingReveal?.workspace != model.selectedWorkspaceID { stagingReveal = nil }
             stagingEdit = nil
+            fileDragScroll.stop()
             stagingSurface = HubStagingSurface()
             let current = model.selectedWorkspaceID
             if current == nil || hoverSelection.needsReveal(current) { workspaceHover.cancel() }
@@ -330,10 +350,23 @@ struct HubView: View {
         .onChange(of: model.currentURL) { _ in renameEntry = nil }
         .onChange(of: model.activeFileView) { _ in renameEntry = nil }
         .onChange(of: model.stagingCardsActive) { _ in renameEntry = nil; stagingProviderFeedback = nil }
+        .sheet(isPresented: $searchingWorkspaces, onDismiss: finishWorkspaceSearch) {
+            HubWorkspaceSearch(model: model, todos: todos, linkedFiles: linkedTodoURLs, onChoose: {
+                chosenSearchTarget = $0
+                searchingWorkspaces = false
+            }, onDismiss: { searchingWorkspaces = false })
+        }
+        .onChange(of: model.directoryLoading) { loading in
+            if !loading { finishSearchFileReveal() }
+        }
+        .onChange(of: model.selectionContext) { context in
+            if let pendingSearchFile, pendingSearchFile.context != context { self.pendingSearchFile = nil }
+        }
+        .onChange(of: pendingSearchFile) { _ in finishSearchFileReveal() }
         .sheet(item: $stagingEdit) { edit in
             HubStagingGroupEditor(model: model, edit: edit) { id in
                 renameEntry = nil
-                stagingReveal = id
+                stagingReveal = .init(workspace: model.selectedWorkspaceID, group: id)
             }
         }
         .onChange(of: dropTargeted) { if $0 { presentation.setFileDragActive(true) } }
@@ -360,6 +393,22 @@ struct HubView: View {
             Button(L("使用新名称")) { if let request = extensionRename { model.rename(request.entry, to: request.name) }; extensionRename = nil }
                 .keyboardShortcut(.defaultAction)
         } message: { Text(L("更改扩展名可能导致原来的应用无法识别文件，不会转换文件格式。")) }
+        .alert(L("移除项目空间？"), isPresented: Binding(get: { removingProject != nil }, set: { if !$0 { removingProject = nil } }), presenting: removingProject) { project in
+            Button(L("取消"), role: .cancel) {}
+            Button(L("归档项目")) { model.setProjectArchived(project.id, archived: true) }
+            Button(L("移除项目"), role: .destructive) { model.removeWorkspace(project.id) }
+        } message: { project in
+            Text(L("移除「\(project.name)」会清除分组和引用，原文件不受影响。归档可保留全部内容，稍后从加号菜单恢复。"))
+        }
+        .alert(L("移除暂存引用？"), isPresented: Binding(get: { pendingRemoval != nil }, set: { if !$0 { pendingRemoval = nil } }), presenting: pendingRemoval) { request in
+            Button(L("取消"), role: .cancel) {}
+            Button(L("移除引用"), role: .destructive) {
+                model.removeStagedFiles(request.urls, from: request.id)
+            }
+        } message: { request in
+            let name = model.workspaces.first { $0.id == request.id }?.name ?? L("暂存区")
+            Text(L("将从「\(name)」移除 \(request.urls.count) 个引用。原文件保留在原处。"))
+        }
         .alert(L("移到废纸篓？"), isPresented: Binding(get: { !pendingTrash.isEmpty }, set: { if !$0 { pendingTrash = [] } })) {
             Button(L("取消"), role: .cancel) { pendingTrash = [] }
             Button(L("移到废纸篓"), role: .destructive) { let urls = pendingTrash; pendingTrash = []; model.trash(urls) }
@@ -644,7 +693,7 @@ struct HubView: View {
     }
 
     private func canHoverWorkspace(_ target: UUID) -> Bool {
-        let ready = model.settings.resolvedHoverSwitchingEnabled && renameEntry == nil && presentation.previewVisible && !presentation.windowMoving && !presentation.layoutChanging &&
+        let ready = model.settings.resolvedHoverSwitchingEnabled && !searchingWorkspaces && renameEntry == nil && presentation.previewVisible && !presentation.windowMoving && !presentation.layoutChanging &&
             !presentation.surfaceAnimating && !HubWorkspaceDragState.isDragging && !HubFileDragState.isDragging &&
             NSEvent.pressedMouseButtons == 0
         guard HubWorkspaceHoverActivation.permits(target: target, current: model.selectedWorkspaceID, ready: ready,
@@ -690,9 +739,9 @@ struct HubView: View {
             if model.settings.resolvedAirDropEnabled {
                 Button { activateShortcut(.airDrop) } label: { HubWorkspaceShortcutLabel(symbol: "airplayaudio", targeted: airDropTargeted) }
                     .buttonStyle(.plain)
-                    .disabled(!canReceiveAirDrop)
+                    .disabled(!canReceiveAirDrop || resolvingSearchFile)
                     .accessibilityLabel("AirDrop")
-                    .help(L("AirDrop · 拖入文件，或先选择文件后点按"))
+                    .help(airDropHelp)
                     .onDrop(of: HubAirDropFileDropDelegate.contentTypes, delegate: HubAirDropFileDropDelegate(
                         canReceive: { presentation.previewVisible && canReceiveAirDrop && !HubWorkspaceDragState.isDragging },
                         targeted: { active in
@@ -771,7 +820,11 @@ struct HubView: View {
                         HubMenuButton(L("移动全部到…"), systemImage: "folder") { model.chooseStagingTransfer(copy: false, urls: model.fixedStagedURLs, fixed: true) }
                             .disabled(model.fixedStagedURLs.isEmpty || model.stagingTransferInProgress)
                         Divider()
-                        HubMenuButton(L("清空暂存引用"), systemImage: "minus.circle") { model.clearFixedShelf() }
+                        HubMenuButton(L("清空暂存引用"), systemImage: "minus.circle") {
+                            if let id = model.stagingWorkspace?.id, !model.fixedStagedURLs.isEmpty {
+                                pendingRemoval = Removal(id: id, urls: model.fixedStagedURLs)
+                            }
+                        }
                             .disabled(model.fixedStagedURLs.isEmpty || model.stagingTransferInProgress)
                         HubMenuButton(L("关闭暂存区"), systemImage: "eye.slash") { model.setStagingEnabled(false) }
                     }
@@ -799,6 +852,17 @@ struct HubView: View {
         }
     }
 
+    private var airDropHelp: String {
+        if resolvingSearchFile { return L("正在读取文件信息…") }
+        if model.isStagingRoot && model.selectedIDs.isEmpty {
+            if stagingFiltered {
+                return model.visibleEntries.isEmpty ? L("没有匹配的项目") : L("AirDrop · 分享匹配的 \(model.visibleEntries.count) 项")
+            }
+            return L("AirDrop · 分享全部 \(model.stagedURLs.count) 项")
+        }
+        return L("AirDrop · 拖入文件，或先选择文件后点按")
+    }
+
     private func activateShortcut(_ item: HubShortcutItem) {
         guard model.visibleShortcutItems.contains(item) else { return }
         prepareWorkspaceHover()
@@ -806,9 +870,8 @@ struct HubView: View {
         case .favorite:
             if let favorite = model.fixedFavoriteWorkspace { model.selectWorkspace(favorite.id) }
         case .airDrop:
-            guard canReceiveAirDrop else { return }
-            let selection = model.selectedURLs
-            let urls = selection.isEmpty && model.isStagingRoot ? model.stagedURLs : selection
+            guard canReceiveAirDrop, !resolvingSearchFile else { return }
+            let urls = model.shortcutShareURLs
             guard !urls.isEmpty else { showsAirDropHint = true; return }
             queueAirDropFiles(urls)
         case .recents:
@@ -913,27 +976,37 @@ struct HubView: View {
 
     @ViewBuilder private var workspaceActionControls: some View {
         Menu {
-            Toggle(L("固定收藏到右上角"), isOn: Binding(
-                get: { model.fixedFavoriteWorkspace != nil },
-                set: { model.setFavoriteShortcutVisible($0) }))
-            Toggle(L("固定最近使用到右上角"), isOn: Binding(
-                get: { model.settings.resolvedRecentShortcutEnabled },
-                set: { model.setRecentShortcutVisible($0) }))
-            Toggle(L("显示文件暂存区"), isOn: Binding(
-                get: { model.settings.resolvedStagingEnabled },
-                set: { model.setStagingEnabled($0) }))
-            Toggle(L("显示待办"), isOn: Binding(
-                get: { model.settings.resolvedTodoShortcutEnabled },
-                set: { model.setTodoShortcutVisible($0) }))
-            Toggle(L("启用 AirDrop"), isOn: Binding(
-                get: { model.settings.resolvedAirDropEnabled },
-                set: { model.settings.airDropEnabled = $0 }))
-            Divider()
-            HubMenuButton(L("新建暂存区…"), systemImage: "tray.full") {
-                creatingStagingTab = true
-            }
+            HubMenuButton(L("新建项目空间…"), systemImage: "tray.full") { creatingStagingTab = true }
             HubMenuButton(L("文件夹工作区…"), systemImage: "folder.badge.plus") { model.chooseWorkspace(mode: .folder) }
             HubMenuButton(L("文件与文件夹合集…"), systemImage: "square.stack.3d.up") { model.chooseWorkspace(mode: .references) }
+            Divider()
+            HubMenuButton(L("全局搜索"), systemImage: "magnifyingglass", action: openWorkspaceSearch)
+            if !model.archivedProjects.isEmpty {
+                Menu(L("已归档的项目")) {
+                    ForEach(model.archivedProjects) { project in
+                        HubMenuButton(project.name.isEmpty ? L("项目空间") : project.name, systemImage: "arrow.uturn.backward") {
+                            model.setProjectArchived(project.id, archived: false)
+                        }.disabled(model.historyBusy)
+                    }
+                }
+            }
+            Menu(L("管理快捷入口")) {
+                Toggle(L("固定收藏到右上角"), isOn: Binding(
+                    get: { model.fixedFavoriteWorkspace != nil },
+                    set: { model.setFavoriteShortcutVisible($0) }))
+                Toggle(L("固定最近使用到右上角"), isOn: Binding(
+                    get: { model.settings.resolvedRecentShortcutEnabled },
+                    set: { model.setRecentShortcutVisible($0) }))
+                Toggle(L("显示固定暂存区"), isOn: Binding(
+                    get: { model.settings.resolvedStagingEnabled },
+                    set: { model.setStagingEnabled($0) }))
+                Toggle(L("显示待办"), isOn: Binding(
+                    get: { model.settings.resolvedTodoShortcutEnabled },
+                    set: { model.setTodoShortcutVisible($0) }))
+                Toggle(L("启用 AirDrop"), isOn: Binding(
+                    get: { model.settings.resolvedAirDropEnabled },
+                    set: { model.settings.airDropEnabled = $0 }))
+            }
         } label: { Image(systemName: "plus").font(.system(size: 14, weight: .medium)).frame(width: HubWorkspaceShortcutLabel.width, height: HubWorkspaceShortcutLabel.height) }
             .menuStyle(.borderlessButton).menuIndicator(.hidden)
             .frame(width: HubWorkspaceShortcutLabel.width, height: HubWorkspaceShortcutLabel.height).clipped()
@@ -947,13 +1020,24 @@ struct HubView: View {
     private var stagingActions: some View {
         let selected = !model.selectedIDs.isEmpty
         let matches = !selected && model.stagingCardsActive && stagingFiltered
-        let unavailable = model.stagedURLs.isEmpty || (matches && model.visibleEntries.isEmpty)
-        let add = Button { stagingEdit = .init() } label: {
+        let context = model.selectionContext
+        let unavailable = resolvingSearchFile || model.stagedURLs.isEmpty || (matches && model.visibleEntries.isEmpty)
+        let add = Button {
+            guard context == model.selectionContext else { return }
+            stagingEdit = .init(workspaceID: context.workspaceID)
+        } label: {
             Label(L("新建分组"), systemImage: "plus")
         }.help(L("新建分组（⇧⌘N）"))
-        let clear = Button { model.clearStagedFiles() } label: {
-            Label(L("清空暂存引用"), systemImage: "minus.circle")
-        }.disabled(model.stagedURLs.isEmpty).help(L("清空暂存引用，保留原文件"))
+        let removeTitle = selected ? L("移除所选引用") : matches ? L("移除匹配的引用") : L("清空暂存引用")
+        let clear = Button {
+            guard context == model.selectionContext, !resolvingSearchFile else { return }
+            let files = model.stagingActionURLs
+            if let id = model.currentShelf?.id, !files.isEmpty {
+                pendingRemoval = Removal(id: id, urls: files)
+            }
+        } label: {
+            Label(removeTitle, systemImage: "minus.circle")
+        }.disabled(unavailable).help(removeTitle)
         let transfers = HStack(spacing: 5) {
             stagingTransferButton(copy: true, matches: matches)
             stagingTransferButton(copy: false, matches: matches)
@@ -1004,23 +1088,32 @@ struct HubView: View {
         if matches { title = copy ? L("复制匹配项到…") : L("移动匹配项到…") }
         else if model.selectedIDs.isEmpty { title = copy ? L("复制全部到…") : L("移动全部到…") }
         else { title = copy ? L("复制所选到…") : L("移动所选到…") }
+        let context = model.selectionContext
         return Button {
-            model.chooseStagingTransfer(copy: copy, urls: matches ? model.visibleEntries.map(\.url) : nil)
+            guard context == model.selectionContext, !resolvingSearchFile else { return }
+            model.chooseStagingTransfer(copy: copy, urls: model.stagingActionURLs)
         } label: {
             Label(title, systemImage: copy ? "doc.on.doc" : "folder")
         }.help(title)
     }
 
     private func stagingGroupMenu(_ urls: [URL]) -> some View {
-        Menu(L("移至分组")) {
+        let request = HubStagingGroupEdit(workspaceID: model.selectedWorkspaceID, urls: urls)
+        return Menu(L("移至分组")) {
             HubMenuButton(L("用所选项新建分组…"), systemImage: "plus") {
-                stagingEdit = .init(urls: urls)
+                if request.isCurrent(in: model) { stagingEdit = request }
             }
             Divider()
-            HubMenuButton(L("未分组"), systemImage: "tray") { model.stageFiles(urls, in: nil) }
+            HubMenuButton(L("未分组"), systemImage: "tray") {
+                guard request.isCurrent(in: model) else { return }
+                model.stageFiles(urls, in: nil, on: request.workspaceID)
+            }
             ForEach(model.stagingGroups) { group in
                 HubMenuButton(group.name, systemImage: "rectangle.stack") {
-                    if model.stageFiles(urls, in: group.id) { stagingReveal = group.id }
+                    guard request.isCurrent(in: model) else { return }
+                    if model.stageFiles(urls, in: group.id, on: request.workspaceID) {
+                        stagingReveal = .init(workspace: request.workspaceID, group: group.id)
+                    }
                 }
             }
         }
@@ -1056,7 +1149,7 @@ struct HubView: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(workspace.name.isEmpty ? workspace.mode.title : model.displayName(for: workspace))
-        .help(model.displayName(for: workspace) + "\n" + (workspace.mode == .recents ? L("自动更新最近使用的文件") : workspace.isStagingTab ? L("暂存区") : workspace.rootPath ?? L("文件与文件夹合集")))
+        .help(model.displayName(for: workspace) + "\n" + (workspace.mode == .recents ? L("自动更新最近使用的文件") : workspace.isStagingTab ? L("项目空间") : workspace.rootPath ?? L("文件与文件夹合集")))
         .onContinuousHover(coordinateSpace: CoordinateSpace.local) { phase in
             shortcutHover(phase, key: workspace.id, action: { model.selectWorkspace(workspace.id) })
         }
@@ -1080,7 +1173,24 @@ struct HubView: View {
                 }.disabled(index == model.tabWorkspaces.count - 1)
             }
             Divider()
-            HubMenuButton(L("移除工作区"), systemImage: "minus.circle") { model.removeWorkspace(workspace.id) }
+            if workspace.isStagingTab {
+                Toggle(L("转移后保留引用"), isOn: Binding(
+                    get: { model.workspaces.first(where: { $0.id == workspace.id })?.retainsStagedFiles == true },
+                    set: { model.setProjectRetainsFiles(workspace.id, enabled: $0) }))
+                    .disabled(model.historyBusy)
+                HubMenuButton(L("归档项目"), systemImage: "archivebox") {
+                    model.setProjectArchived(workspace.id, archived: true)
+                }.disabled(model.historyBusy)
+                HubMenuButton(L("移除项目…"), systemImage: "minus.circle") { removingProject = workspace }
+                    .disabled(model.historyBusy)
+            } else {
+                if model.canConvertCollectionToProject(workspace) {
+                    HubMenuButton(L("转为项目空间"), systemImage: "tray.full") {
+                        model.convertCollectionToProject(workspace.id)
+                    }.disabled(model.historyBusy)
+                }
+                HubMenuButton(L("移除工作区"), systemImage: "minus.circle") { model.removeWorkspace(workspace.id) }
+            }
         }
         .overlay(HubWorkspaceDragBridge(
             workspaceID: workspace.id,
@@ -1155,6 +1265,15 @@ struct HubView: View {
     /// and file cells only publish geometry; neither owns the file session.
     private func nativeFileDrop(regions: [HubFileDropRegion: CGRect], frames: [URL: CGRect], size: CGSize) -> some View {
         var regions = regions
+        // Only expose the space below the last row. Section headers, editor
+        // margins, scroll gutters and the footer must not create a task.
+        if let viewport = regions[.todoViewport] {
+            let top = max(viewport.minY, regions[.todoList]?.maxY ?? viewport.minY)
+            if viewport.maxY - top >= 18 {
+                regions[.todoBlank] = CGRect(x: viewport.minX + 10, y: top, width: max(0, viewport.width - 20),
+                                              height: viewport.maxY - top)
+            }
+        }
         // Scrolling fixed shortcuts shares the same visible-viewport contract
         // as ordinary tabs. Offscreen AirDrop/staging icons cannot receive a
         // file through the notch or through the always-visible add action.
@@ -1194,6 +1313,7 @@ struct HubView: View {
                     (model.isTodoWorkspace && regions[.todoViewport]?.contains(point) == true)
             },
             operation: { point, urls, payload, copy in
+                let copy = copy || payload?.copyOnly == true
                 let slot = insertion(at: point).flatMap { model.isKnownNonFolderDrop(urls, knownFolderURLs: payload?.folderURLs) ? nil : $0 }
                 let region = slot == nil ? HubFileDropRegion.at(point, in: regions) : nil
                 let inTodoViewport = model.isTodoWorkspace && regions[.todoViewport]?.contains(point) == true
@@ -1204,21 +1324,37 @@ struct HubView: View {
                 else { plan = region.flatMap {
                     fileDropPlan(region: $0, point: point, frames: frames, regions: regions, order: order, payload: payload, copy: copy, urls: urls)
                 } }
-                if inTodoViewport && canReceiveTodoDrop(urls) {
-                    if case .todoTask(let id)? = region, plan?.action == .todoAttach { setTodoDropTarget(.task(id)) }
-                    else if region == .todoCreate && plan != nil { setTodoDropTarget(.create) }
-                    else { setTodoDropTarget(.browsing) }
-                } else { setTodoDropTarget(.idle) }
+                let period = region?.todoPeriod
+                if model.isTodoWorkspace, canReceiveTodoDrop(urls) {
+                    let viewport = region == .todoCreate || region == .todoArchive ? nil : regions[.todoViewport]
+                    let speed = viewport.flatMap { HubFileDragScroll.edgeSpeed(at: point, in: $0) }
+                    fileDragScroll.track(speed: speed, view: todoScroll.probe)
+                    if let period { setTodoDropTarget(.period(period)) }
+                    else if region == .todoShortcut { setTodoDropTarget(.shortcut) }
+                    else if case .todoTask(let id)? = region, plan?.action == .todoAttach { setTodoDropTarget(.task(id)) }
+                    else if region == .todoArchive { setTodoDropTarget(.archive) }
+                    else if region == .todoBlank, let first = urls.first, plan != nil {
+                        setTodoDropTarget(.blank(first.deletingPathExtension().lastPathComponent, urls.count))
+                    } else if region == .todoCreate && plan != nil { setTodoDropTarget(.create) }
+                    else { setTodoDropTarget(inTodoViewport ? .browsing : .idle) }
+                } else {
+                    setTodoDropTarget(.idle)
+                    updateStagingDragScroll(at: point, region: region, action: plan?.action, regions: regions)
+                }
                 if case .workspace(let id)? = region {
                     workspaceSpringLoader.enter(id, delay: model.settings.switchDelay,
-                        canActivate: { presentation.previewVisible && model.workspaces.contains(where: { $0.id == id }) },
+                        canActivate: { presentation.previewVisible && model.workspaces.contains(where: { $0.id == id && !$0.isArchived }) },
                         activate: { if model.selectedWorkspaceID != id { model.selectWorkspace(id) } })
                 } else if region == .staging {
                     let id = model.settings.stagingWorkspaceID ?? stagingHoverID
                     workspaceSpringLoader.enter(id, delay: model.settings.switchDelay,
                         canActivate: { model.settings.resolvedStagingEnabled },
                         activate: { if !model.isFixedStagingSelected { model.openStagingWorkspace() } })
-                } else if region == .todoShortcut {
+                } else if case .todoPeriod(let id)? = region, let period, let todos, plan != nil {
+                    workspaceSpringLoader.enter(id, delay: model.settings.switchDelay,
+                        canActivate: { presentation.previewVisible && model.isTodoWorkspace && todos.period != period },
+                        activate: { todos.period = period })
+                } else if region == .todoShortcut, plan != nil {
                     let id = HubShortcutItem.todo.dragID
                     workspaceSpringLoader.enter(id, delay: model.settings.switchDelay,
                         canActivate: { presentation.previewVisible && model.settings.resolvedTodoShortcutEnabled },
@@ -1250,8 +1386,11 @@ struct HubView: View {
                     plan == nil || plan?.action == .groupedReorderBlocked ? [] : .copy
             }, exited: clearFileDrop,
             receive: { urls, payload, point, copy in
+                let copy = copy || payload?.copyOnly == true
                 if let region = HubFileDropRegion.at(point, in: regions) {
                     switch region {
+                    case .todoTask, .todoPeriod, .todoCreate, .todoBlank:
+                        guard model.isTodoWorkspace, model.selectedWorkspaceID == snapshotID else { return false }
                     case .stagingGroup where cardsWereActive, .content where cardsWereActive:
                         guard model.selectedWorkspaceID == snapshotID else { return false }
                     default: break
@@ -1266,7 +1405,7 @@ struct HubView: View {
                     let target: UUID?
                     if case .todoTask(let id) = region { target = id } else { target = nil }
                     let tag = todos.tagFilter
-                    let deadline = todos.period.defaultDeadline(now: Date())
+                    let deadline = (region.todoPeriod ?? todos.period).defaultDeadline(now: Date())
                     let accepted = todos.attach(urls, to: target, tag: tag, deadline: deadline) { id in
                         guard model.settings.resolvedTodoShortcutEnabled else { return }
                         // Do not switch back over an intentional navigation
@@ -1275,6 +1414,7 @@ struct HubView: View {
                             todos.revealRequest = .init(id: id, editTitle: target == nil, scrollToTask: target == nil)
                         }
                     }
+                    if accepted, let period = region.todoPeriod { todos.period = period }
                     if accepted && region == .todoShortcut { model.selectWorkspace(HubShortcutItem.todo.dragID) }
                     return finishExternalColorDrop(accepted, payload: payload)
                 }
@@ -1356,7 +1496,24 @@ struct HubView: View {
         if target != todoDropTarget { todoDropTarget = target }
     }
 
+    private func updateStagingDragScroll(at point: CGPoint, region: HubFileDropRegion?, action: HubFileDropPlan.Action?,
+                                         regions: [HubFileDropRegion: CGRect]) {
+        guard model.stagingCardsActive, let board = regions[.content], board.contains(point),
+              !model.stagingTransferInProgress else { fileDragScroll.stop(); return }
+        // A partially clipped card must not acquire an artificial scrolling
+        // edge at the board boundary. Only its actual file pane can scroll.
+        if case .stagingGroup(let id) = region, action == .reorder,
+           let pane = regions[.stagingRows(id)], let view = stagingSurface.dragPanes[.stagingRows(id)]?.view,
+           let speed = HubFileDragScroll.edgeSpeed(at: point, in: pane) {
+            fileDragScroll.track(speed: speed, view: view)
+        } else if action == .stageInGroup || action == .createStagingGroup || action == .reorder {
+            let speed = HubFileDragScroll.edgeSpeed(at: point, in: board)
+            fileDragScroll.track(speed: speed, view: stagingSurface.dragPanes[.content]?.view)
+        } else { fileDragScroll.stop() }
+    }
+
     private func clearFileDrop() {
+        fileDragScroll.stop()
         setTodoDropTarget(.idle)
         fileDropTarget = nil; updateFileDropFeedback(nil); nativeColorDropHint = nil; dropTargeted = false; stagingDropTargeted = false; airDropTargeted = false
         workspaceSpringLoader.cancel()
@@ -1404,12 +1561,13 @@ struct HubView: View {
         let content = regions[.content] ?? .zero
         switch region {
         case .todoTask(let id):
-            guard model.isTodoWorkspace, canReceiveTodoDrop(urls), let task = todos?.task(id) else { return nil }
+            guard model.isTodoWorkspace, payload?.sourceTodoID != id, canReceiveTodoDrop(urls), let task = todos?.task(id) else { return nil }
             return HubFileDropPlan(workspaceID: nil, directory: nil, item: nil, title: task.title, action: .todoAttach)
-        case .todoShortcut, .todoCreate:
+        case .todoShortcut, .todoCreate, .todoBlank, .todoPeriod:
             guard model.settings.resolvedTodoShortcutEnabled, canReceiveTodoDrop(urls),
                   region == .todoShortcut || model.isTodoWorkspace else { return nil }
-            return HubFileDropPlan(workspaceID: nil, directory: nil, item: nil, title: L("待办"), action: .todoCreate)
+            let title = region == .todoShortcut ? L("松开新建，停留选择已有待办") : region.todoPeriod?.creationHint ?? L("松开以创建待办")
+            return HubFileDropPlan(workspaceID: nil, directory: nil, item: nil, title: title, action: .todoCreate)
         case .colorLabel(let value):
             guard canReceiveColorLabelDrop, let label = HubFinderLabel(rawValue: value),
                   !urls.isEmpty, urls.count <= HubModel.maximumReferences else { return nil }
@@ -1422,7 +1580,7 @@ struct HubView: View {
         case .airDrop:
             return HubFileDropPlan.airDrop(urls: urls, allowed: presentation.previewVisible && canReceiveAirDrop)
         case .workspace(let id):
-            guard let workspace = model.workspaces.first(where: { $0.id == id }), workspace.mode != .recents else { return nil }
+            guard let workspace = model.workspaces.first(where: { $0.id == id && !$0.isArchived }), workspace.mode != .recents else { return nil }
             return HubFileDropPlan(workspaceID: id, directory: workspace.rootURL, item: nil,
                 title: model.displayName(for: workspace), action: workspace.mode == .references ? .reference : copy ? .copy : .move)
         case .staging:
@@ -1499,14 +1657,14 @@ struct HubView: View {
                 item: nil,
                 title: model.currentURL?.lastPathComponent ?? model.selectedWorkspace.map { model.displayName(for: $0) } ?? L("当前工作区"),
                 action: reorder ? .reorder : reference ? .reference : copy ? .copy : .move, slot: slot)
-        case .item, .stagingRows, .tabViewport, .header, .headerControls, .headerMusic, .todoViewport: return nil
+        case .item, .stagingRows, .tabViewport, .header, .headerControls, .headerMusic, .todoViewport, .todoArchive, .todoList: return nil
         }
     }
 
     private func workspaceFileDrop(_ workspace: Workspace) -> HubWorkspaceFileDropDelegate {
         HubWorkspaceFileDropDelegate(
             id: workspace.id, loader: workspaceSpringLoader, delay: model.settings.switchDelay,
-            canActivate: { presentation.previewVisible && !HubWorkspaceDragState.isDragging && model.workspaces.contains(where: { $0.id == workspace.id }) },
+            canActivate: { presentation.previewVisible && !HubWorkspaceDragState.isDragging && model.workspaces.contains(where: { $0.id == workspace.id && !$0.isArchived }) },
             activate: { if model.selectedWorkspaceID != workspace.id { model.selectWorkspace(workspace.id) } },
             acceptsDrop: workspace.mode != .recents,
             movesFiles: workspace.mode == .folder,
@@ -1516,6 +1674,7 @@ struct HubView: View {
                 // Releasing on a tab targets its root, never a stale directory
                 // retained by the workspace that was visible before the dwell.
                 model.selectWorkspace(workspace.id)
+                guard model.selectedWorkspaceID == workspace.id else { return false }
                 return receiveDrop(providers, destination: workspace.rootURL, reorderLocal: false)
             })
     }
@@ -1541,8 +1700,12 @@ struct HubView: View {
                     .layoutPriority(1)
             }
             HStack(spacing: 5) {
-                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField(model.isStagingRoot ? L("搜索暂存区") : model.isRecentsRoot ? L("搜索最近使用") : L("搜索当前文件夹"), text: $model.search).textFieldStyle(.plain).font(.system(size: 11))
+                Button(action: openWorkspaceSearch) {
+                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                        .frame(width: 18, height: 16).contentShape(Rectangle())
+                }.buttonStyle(.plain).help(L("全局搜索")).accessibilityLabel(L("全局搜索"))
+                    .accessibilityIdentifier("filedock.open-search")
+                TextField(model.isStagingRoot ? (model.isFixedStagingSelected ? L("搜索暂存区") : L("搜索项目")) : model.isRecentsRoot ? L("搜索最近使用") : L("搜索当前文件夹"), text: $model.search).textFieldStyle(.plain).font(.system(size: 11))
                 if !model.search.isEmpty { Button { model.search = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }.buttonStyle(.plain) }
             }.padding(.horizontal, 8).padding(.vertical, 6).background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 6)).frame(minWidth: 100, maxWidth: 210).layoutPriority(2)
             HStack(spacing: 1) {
@@ -1583,7 +1746,7 @@ struct HubView: View {
             }.frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if model.stagingCardsActive && (!model.visibleEntries.isEmpty || !stagingFiltered) {
             HubStagingBoard(model: model, edit: $stagingEdit, reveal: $stagingReveal,
-                            filtered: stagingFiltered, surface: stagingSurface, receive: { id, providers in
+                            folds: $stagingFolds, filtered: stagingFiltered, surface: stagingSurface, receive: { id, providers in
                 receiveStagingDrop(providers, staging: .group(id))
             }, row: stagingRow, lightweight: presentation.defersFileRendering, quickLook: { preview([$0]) })
             .id(model.selectedWorkspaceID)
@@ -1620,9 +1783,7 @@ struct HubView: View {
         }
     }
 
-    private var stagingFiltered: Bool {
-        !model.search.isEmpty || model.colorLabelFilter != nil || model.fileTypeFilter != nil
-    }
+    private var stagingFiltered: Bool { model.stagingFiltered }
 
     private func stagingRow(_ entry: FileEntry) -> some View {
         let mode = model.activeFileView
@@ -1993,7 +2154,14 @@ struct HubView: View {
         return ZStack(alignment: .trailing) {
             Text(L("\(total) 个项目")).hidden().accessibilityHidden(true)
             Text(L("已选 \(total) / \(total)")).hidden().accessibilityHidden(true)
-            Text(model.selectedIDs.isEmpty ? L("\(model.visibleEntries.count) 个项目") : L("已选 \(model.selectedIDs.count) / \(model.visibleEntries.count)"))
+            if model.isStagingRoot {
+                Text(L("匹配 \(total) / \(total)")).hidden().accessibilityHidden(true)
+            }
+            if model.isStagingRoot && stagingFiltered && model.selectedIDs.isEmpty {
+                Text(L("匹配 \(model.visibleEntries.count) / \(total)"))
+            } else {
+                Text(model.selectedIDs.isEmpty ? L("\(model.visibleEntries.count) 个项目") : L("已选 \(model.selectedIDs.count) / \(model.visibleEntries.count)"))
+            }
         }.font(.system(size: 10)).monospacedDigit().foregroundStyle(.secondary).fixedSize()
     }
 
@@ -2004,9 +2172,14 @@ struct HubView: View {
 
     @ViewBuilder private var backgroundMenu: some View {
         if model.isStagingRoot {
-            HubMenuButton(L("新建分组…"), systemImage: "rectangle.stack.badge.plus") { stagingEdit = .init() }
+            let request = HubStagingGroupEdit(workspaceID: model.selectedWorkspaceID)
+            HubMenuButton(L("新建分组…"), systemImage: "rectangle.stack.badge.plus") {
+                if request.isCurrent(in: model) { stagingEdit = request }
+            }
             if model.stagingCardsActive && model.currentShelf?.stagingSlots != nil {
-                HubMenuButton(L("自动排列"), systemImage: "rectangle.grid.2x2") { model.resetStagingArrangement() }
+                HubMenuButton(L("自动排列"), systemImage: "rectangle.grid.2x2") {
+                    if request.isCurrent(in: model) { model.resetStagingArrangement() }
+                }
             }
         }
         if let directory = model.currentURL {
@@ -2054,9 +2227,14 @@ struct HubView: View {
     }
 
     @ViewBuilder private func fileMenu(_ entry: FileEntry) -> some View {
+        let source = fileDragContext
         let urls = model.selectedIDs.contains(entry.url) && model.selectedIDs.count > 1 ? model.selectedURLs : [entry.url]
         let busy = model.stagingTransferInProgress || model.sharingInProgress || model.fileOperationsInProgress > 0
-        HubMenuButton(L("打开"), systemImage: "arrow.up.forward.square") { if urls.count == 1 { model.open(entry) } else { urls.forEach { NSWorkspace.shared.open($0) } } }
+        HubMenuButton(L("打开"), systemImage: "arrow.up.forward.square") {
+            guard source == fileDragContext else { return }
+            if urls.count == 1 { model.open(entry) }
+            else { urls.forEach { NSWorkspace.shared.open($0) } }
+        }
         if !entry.isDirectory || entry.isPackage {
             Menu(L("打开方式")) {
                 ForEach(NSWorkspace.shared.urlsForApplications(toOpen: entry.url), id: \.self) { application in
@@ -2070,7 +2248,11 @@ struct HubView: View {
         HubMenuButton(L("快速查看"), systemImage: "eye") { preview(urls) }.disabled(HubInlinePreviewPolicy.quickLookURLs(urls).isEmpty)
         HubMenuButton(L("在访达中显示"), systemImage: "folder") { NSWorkspace.shared.activateFileViewerSelecting(urls) }
         HubMenuButton(L("显示简介"), systemImage: "info.circle") { model.performFinderAction(.information, urls: urls) }.disabled(busy || urls.count > 20)
-        if urls.count == 1 { HubMenuButton(L("重新命名…"), systemImage: "pencil") { beginRename(entry) }.disabled(model.isStagingRoot && model.stagingTransferInProgress) }
+        if urls.count == 1 {
+            HubMenuButton(L("重新命名…"), systemImage: "pencil") {
+                if source == fileDragContext { beginRename(entry) }
+            }.disabled(model.isStagingRoot && model.stagingTransferInProgress)
+        }
         Divider()
         HubMenuButton(L("压缩"), systemImage: "archivebox") { model.performFinderAction(.compress, urls: urls) }.disabled(busy)
         HubMenuButton(HubFinderAction.duplicateMenuTitle, systemImage: "plus.square.on.square") { model.performFinderAction(.duplicate, urls: urls) }.disabled(busy)
@@ -2079,12 +2261,25 @@ struct HubView: View {
         HubMenuButton(L("拷贝"), systemImage: "doc.on.doc") { model.copyFiles(urls) }
         HubMenuButton(L("复制路径"), systemImage: "link") { model.copyPath(urls) }
         HubStageMenu(model: model, urls: urls).disabled(model.stagingTransferInProgress)
+        if model.settings.resolvedTodoShortcutEnabled, let todos {
+            HubMenuButton(L("查看关联待办…"), systemImage: "checkmark.circle") {
+                guard source == fileDragContext, model.settings.resolvedTodoShortcutEnabled,
+                      !todos.loadFailed, !urls.isEmpty else { return }
+                let visible = Set(model.visibleEntries.map(\.url))
+                guard urls.allSatisfy(visible.contains) else { return }
+                showSearch(linkedFiles: urls)
+            }.disabled(todos.loadFailed)
+        }
         if model.isStagingRoot {
             stagingGroupMenu(urls).disabled(model.stagingTransferInProgress)
-            HubMenuButton(L("复制到文件夹…"), systemImage: "doc.on.doc") { model.chooseStagingTransfer(copy: true, urls: urls) }
-                .disabled(model.stagingTransferInProgress)
-            HubMenuButton(L("移动到文件夹…"), systemImage: "folder") { model.chooseStagingTransfer(copy: false, urls: urls) }
-                .disabled(model.stagingTransferInProgress)
+            HubMenuButton(L("复制到文件夹…"), systemImage: "doc.on.doc") {
+                guard source == fileDragContext, model.isStagingRoot else { return }
+                model.chooseStagingTransfer(copy: true, urls: urls)
+            }.disabled(model.stagingTransferInProgress)
+            HubMenuButton(L("移动到文件夹…"), systemImage: "folder") {
+                guard source == fileDragContext, model.isStagingRoot else { return }
+                model.chooseStagingTransfer(copy: false, urls: urls)
+            }.disabled(model.stagingTransferInProgress)
         }
         HubMenuButton(L("共享…"), systemImage: "square.and.arrow.up") { NotificationCenter.default.post(name: Notification.Name("HubShare"), object: nil, userInfo: ["urls": urls]) }
             .disabled(model.sharingInProgress || model.stagingTransferInProgress || model.fileOperationsInProgress > 0)
@@ -2111,11 +2306,19 @@ struct HubView: View {
         if model.selectedWorkspace?.mode == .references && model.currentURL == nil {
             Divider()
             if !model.stagingCardsActive, let paths = model.selectedWorkspace?.referencePaths, let index = paths.firstIndex(of: entry.url.path) {
-                HubMenuButton(L("向前移动"), systemImage: "arrow.left") { if index > 0 { model.reorderReference(entry.url, before: URL(fileURLWithPath: paths[index - 1])) } }.disabled(index == 0 || model.groupingActive)
-                HubMenuButton(L("向后移动"), systemImage: "arrow.right") { if index + 1 < paths.count { model.reorderReference(URL(fileURLWithPath: paths[index + 1]), before: entry.url) } }.disabled(index + 1 >= paths.count || model.groupingActive)
+                HubMenuButton(L("向前移动"), systemImage: "arrow.left") {
+                    guard source == fileDragContext, index > 0 else { return }
+                    model.reorderReference(entry.url, before: URL(fileURLWithPath: paths[index - 1]))
+                }.disabled(index == 0 || model.groupingActive)
+                HubMenuButton(L("向后移动"), systemImage: "arrow.right") {
+                    guard source == fileDragContext, index + 1 < paths.count else { return }
+                    model.reorderReference(URL(fileURLWithPath: paths[index + 1]), before: entry.url)
+                }.disabled(index + 1 >= paths.count || model.groupingActive)
             }
-            HubMenuButton(model.isStagingRoot ? L("从暂存区移除引用") : L("从合集中移除引用"), systemImage: "minus.circle") { model.removeReferences(urls) }
-                .disabled(model.isStagingRoot && model.stagingTransferInProgress)
+            HubMenuButton(model.isStagingRoot ? L("从暂存区移除引用") : L("从合集中移除引用"), systemImage: "minus.circle") {
+                guard source == fileDragContext, model.isReferenceRoot else { return }
+                model.removeReferences(urls)
+            }.disabled(model.isStagingRoot && model.stagingTransferInProgress)
         }
         if !model.isStagingRoot {
             Divider()
@@ -2219,7 +2422,8 @@ struct HubView: View {
         guard fileProviders.count <= 20000, let ticket = HubImportActivity.begin() else { return false }
         // The provider-only path cannot inspect the source's operation mask.
         // Preserve external originals when AppKit did not supply that mask.
-        let copy = HubFileDragState.localPayload(for: providers) == nil || NSEvent.modifierFlags.contains(.option)
+        let payload = HubFileDragState.localPayload(for: providers)
+        let copy = payload?.copyOnly != false || NSEvent.modifierFlags.contains(.option)
         let workspaceID = model.selectedWorkspaceID
         let batch = HubDropBatch(count: fileProviders.count) { urls in
             HubImportActivity.end(ticket)
@@ -2276,7 +2480,7 @@ struct HubView: View {
                 model.setColorLabelFilter(nil)
                 model.setFileTypeFilter(nil)
             }
-            stagingReveal = id
+            stagingReveal = .init(workspace: model.selectedWorkspaceID, group: id)
         }
         return true
     }
@@ -2367,9 +2571,17 @@ struct HubView: View {
     private func fileName(_ entry: FileEntry, grid: Bool = false) -> some View {
         let editing = renameEntry?.url == entry.url
         let context = fileDragContext, mode = model.activeFileView, session = renameSessionID
-        return Text(entry.name).font(.system(size: model.settings.fontSize))
-            .lineLimit(grid ? 2 : 1).multilineTextAlignment(grid ? .center : .leading)
-            .fileNameTooltip(entry.url.lastPathComponent, displayName: entry.name, fontSize: model.settings.fontSize, lines: grid ? 2 : 1, enabled: !editing)
+        let source = model.sourceHint(for: entry)
+        let lines = grid && source == nil ? 2 : 1
+        return VStack(alignment: grid ? .center : .leading, spacing: 0) {
+            Text(entry.name).font(.system(size: model.settings.fontSize))
+                .lineLimit(lines).multilineTextAlignment(grid ? .center : .leading)
+                .fileNameTooltip(entry.url.lastPathComponent, displayName: entry.name, fontSize: model.settings.fontSize, lines: lines, enabled: !editing)
+            if let source {
+                Text(verbatim: source).font(.system(size: 10)).foregroundStyle(.secondary)
+                    .lineLimit(1).truncationMode(.middle).help(entry.url.path)
+            }
+        }
             .frame(maxWidth: .infinity, minHeight: grid ? 29 : nil, alignment: grid ? .top : .leading)
             .opacity(editing ? 0 : 1).accessibilityHidden(editing)
             .overlay {
@@ -2398,6 +2610,59 @@ struct HubView: View {
         } else { model.rename(entry, to: name) }
     }
 
+    private func openWorkspaceSearch() { showSearch(linkedFiles: []) }
+
+    private func showSearch(linkedFiles: [URL]) {
+        guard !searchingWorkspaces, !HubFileDragState.isDragging, !HubWorkspaceDragState.isDragging else { return }
+        prepareWorkspaceHover()
+        chosenSearchTarget = nil
+        linkedTodoURLs = linkedFiles
+        searchingWorkspaces = true
+    }
+
+    // No selection usually means “the entire board”. While locating one file,
+    // never let an accelerator or toolbar action silently expand to that scope.
+    private var resolvingSearchFile: Bool { pendingSearchFile?.context == model.selectionContext }
+
+    private func finishSearchFileReveal() {
+        guard !model.directoryLoading, let pending = pendingSearchFile else { return }
+        pendingSearchFile = nil
+        if let target = pending.select(in: model) { stagingReveal = target }
+    }
+
+    private func finishWorkspaceSearch() {
+        linkedTodoURLs = []
+        prepareWorkspaceHover()
+        guard let target = chosenSearchTarget else { return }
+        chosenSearchTarget = nil
+        navigateToTarget(target)
+    }
+
+    private func navigateToTarget(_ target: HubSearchTarget) {
+        pendingSearchFile = nil
+        switch target {
+        case .todo(let id):
+            guard let todos, todos.task(id) != nil, model.settings.resolvedTodoShortcutEnabled else { return }
+            model.selectWorkspace(HubShortcutItem.todo.dragID)
+            todos.revealRequest = .init(id: id)
+        case .workspace(let id):
+            if model.archivedProjects.contains(where: { $0.id == id }) {
+                model.setProjectArchived(id, archived: false)
+            } else { model.selectWorkspace(id) }
+        case .group(let id, let group):
+            guard model.availableWorkspaces.contains(where: { $0.id == id && $0.stagingGroups?.contains(where: { $0.id == group }) == true }) else { return }
+            model.selectWorkspace(id)
+            model.setColorLabelFilter(nil)
+            model.setFileTypeFilter(nil)
+            stagingReveal = .init(workspace: id, group: group)
+        case .file(let id, let url):
+            let request = HubSearchFile(workspace: id, url: url)
+            guard request.navigate(in: model) else { return }
+            if model.directoryLoading { pendingSearchFile = request.pending(in: model) }
+            else if let target = request.select(in: model) { stagingReveal = target }
+        }
+    }
+
     private func handleKey(_ event: NSEvent) -> Bool {
         if let grip = HubStagingColumnGrip.GripView.active {
             if event.keyCode == 53 { grip.cancel() }
@@ -2412,8 +2677,8 @@ struct HubView: View {
             if event.keyCode == 53 { HubMarqueeSelectionState.cancel() }
             return true
         }
-        guard !HubFileDragState.isDragging, !HubWorkspaceDragState.isDragging, !musicControlsFocused,
-              !model.isTodoWorkspace else { return false }
+        guard !HubFileDragState.isDragging, !HubWorkspaceDragState.isDragging, !musicControlsFocused else { return false }
+        guard !model.isTodoWorkspace else { return false }
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         let command = flags.contains(.command)
         if command && event.charactersIgnoringModifiers == "a" { model.selectedIDs = Set(model.visibleEntries.map(\.url)); return true }
@@ -2429,8 +2694,9 @@ struct HubView: View {
             model.performFinderAction(action, urls: model.selectedURLs); return true
         }
         if command && event.keyCode == 51 {
-            if model.isStagingRoot { model.removeStagedFiles(model.selectedURLs) }
-            else { pendingTrash = model.selectedURLs }
+            if model.isStagingRoot {
+                if !model.selectedIDs.isEmpty { model.removeStagedFiles(model.stagingActionURLs) }
+            } else { pendingTrash = model.selectedURLs }
             return true
         }
         if command && event.keyCode == 125 { model.openSelected(); return true }
@@ -2440,7 +2706,7 @@ struct HubView: View {
         if plainCommand && (event.charactersIgnoringModifiers == "]" || event.keyCode == 30) { model.goForward(); return true }
         if command && event.charactersIgnoringModifiers == "r" { model.refresh(); return true }
         if command && flags.contains(.shift) && event.keyCode == 45 {
-            if model.isStagingRoot { stagingEdit = .init() }
+            if model.isStagingRoot { stagingEdit = .init(workspaceID: model.selectedWorkspaceID) }
             else { folderName = L("新建文件夹"); newFolder = true }
             return true
         }
@@ -2461,6 +2727,46 @@ struct HubView: View {
             return true
         }
         return false
+    }
+}
+
+/// A directory can finish loading after the search sheet has closed.
+/// Discard a pending reveal if the user has since navigated, filtered or selected.
+@MainActor struct HubSearchFile: Equatable {
+    let workspace: UUID
+    let url: URL
+    var context: HubModel.SelectionContext? = nil
+
+    func pending(in model: HubModel) -> Self {
+        Self(workspace: workspace, url: url, context: model.selectionContext)
+    }
+
+    func navigate(in model: HubModel) -> Bool {
+        guard let board = model.availableWorkspaces.first(where: { $0.id == workspace }) else { return false }
+        // A file can also be visible inside a real folder on this board.
+        // Prefer its root reference so Delete retains reference-only semantics.
+        let direct = board.mode == .references && board.referencePaths.contains(url.path)
+        let here = model.selectedWorkspaceID == workspace && (!direct || model.isReferenceRoot)
+            && model.entries.contains { $0.url.path == url.path }
+        if !here {
+            guard direct else { return false }
+            model.selectWorkspace(workspace)
+        }
+        model.setColorLabelFilter(nil)
+        model.setFileTypeFilter(nil)
+        model.search = ""
+        model.selectedIDs = []
+        return true
+    }
+
+    func select(in model: HubModel) -> HubStagingReveal? {
+        if let context, context != model.selectionContext { return nil }
+        guard model.selectedWorkspaceID == workspace, !model.stagingFiltered, model.selectedIDs.isEmpty,
+              let entry = model.entries.first(where: { $0.url.path == url.path }) else { return nil }
+        if !model.isStagingRoot { model.search = entry.name }
+        model.selectedIDs = [entry.url]
+        guard model.isStagingRoot else { return nil }
+        return .init(workspace: workspace, group: model.stagingGroupID(for: entry.url))
     }
 }
 
@@ -2500,12 +2806,15 @@ struct HubKeyMonitor: NSViewRepresentable {
     private let symbols = ["folder", "folder.fill", "folder.badge.gearshape", "tray.and.arrow.down", "desktopcomputer", "doc", "doc.text", "doc.richtext", "photo", "photo.on.rectangle", "music.note", "play.rectangle", "hammer", "terminal", "chevron.left.forwardslash.chevron.right", "book", "books.vertical", "pencil", "paintpalette", "briefcase", "archivebox", "square.stack.3d.up", "star", "heart", "bookmark", "house", "globe", "paperplane", "cloud", "externaldrive", "internaldrive", "server.rack", "person", "person.2", "lightbulb", "sparkles", "calendar", "clock", "checkmark.circle", "flag", "bolt", "leaf", "pawprint", "gamecontroller", "graduationcap", "brain", "chart.bar", "chart.pie", "camera", "film", "gift", "cart", "building.2", "network", "link", "shippingbox", "note.text", "list.bullet", "square.grid.2x2", "rectangle.stack", "cube", "atom", "app", "gearshape", "wrench.and.screwdriver", "scissors", "paperclip", "tag", "pin", "map", "location", "airplane", "car", "bicycle", "figure.walk", "sun.max", "moon", "flame", "drop", "snowflake", "tree", "mountain.2", "waveform", "headphones", "mic", "keyboard", "display", "iphone", "ipad", "laptopcomputer", "printer", "scanner", "wifi", "antenna.radiowaves.left.and.right", "lock", "key", "shield", "hand.thumbsup", "face.smiling", "cup.and.saucer", "fork.knife", "bed.double", "cross.case", "stethoscope"]
     var body: some View {
         VStack(alignment: .leading, spacing: 17) {
-            Text(creating ? L("新建暂存区") : L("编辑工作区")).font(.title3.bold())
+            Text(creating ? L("新建项目空间") : L("编辑工作区")).font(.title3.bold())
             HStack(spacing: 12) {
                 if let path = workspace.customIconPath { HubWorkspaceCustomIcon(path: path, fallbackSymbol: workspace.symbol, tint: .accentColor).frame(width: 36, height: 36) } else { Image(systemName: workspace.symbol).font(.system(size: 30)).foregroundStyle(Color.accentColor).frame(width: 42) }
                 TextField(L("工作区名称"), text: $workspace.name).textFieldStyle(.roundedBorder)
             }
-            Text(workspace.isStagingTab ? L("独立的卡片和分组，只保存文件引用。") : workspace.mode == .folder ? L("文件夹：\(workspace.rootPath ?? L("未选择"))") : workspace.mode == .recents ? L("最近使用 · 自动更新最近打开的文件") : L("文件与文件夹合集 · \(workspace.referencePaths.count) 个引用")).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+            let projectDetail = creating || workspace.retainsStagedFiles
+                ? L("用卡片分组整理文件。复制后保留引用，移动后跟随新位置。")
+                : L("成功转移后会移除引用。可右键点击项目标签，开启「转移后保留引用」。")
+            Text(workspace.isStagingTab ? projectDetail : workspace.mode == .folder ? L("文件夹：\(workspace.rootPath ?? L("未选择"))") : workspace.mode == .recents ? L("最近使用 · 自动更新最近打开的文件") : L("文件与文件夹合集 · \(workspace.referencePaths.count) 个引用")).font(.caption).foregroundStyle(.secondary).lineLimit(2)
             TextField(L("搜索图标名称，或直接输入 SF Symbol 名称"), text: $symbolSearch).textFieldStyle(.roundedBorder)
             ScrollView {
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 9), spacing: 9) {
@@ -2519,7 +2828,7 @@ struct HubKeyMonitor: NSViewRepresentable {
                 if !symbolSearch.isEmpty, NSImage(systemSymbolName: symbolSearch, accessibilityDescription: nil) != nil { Button(L("使用此符号")) { workspace.symbol = symbolSearch; workspace.customIconPath = nil } }
                 Spacer()
                 Button(L("取消")) { dismiss() }.keyboardShortcut(.cancelAction)
-                Button(creating ? L("新建暂存区") : L("保存")) {
+                Button(creating ? L("新建项目空间") : L("保存")) {
                     workspace.name = workspace.name.trimmingCharacters(in: .whitespacesAndNewlines)
                     if creating {
                         model.addStagingTab(named: workspace.name, symbol: workspace.symbol, icon: workspace.customIconPath)

@@ -159,18 +159,26 @@ struct HubStagingGridMove {
 
         // Stretch only a strip of empty header and gutter. Neither the title
         // nor the trailing controls belong to the stretchable center.
-        let oldHeader = old.minY >= source.capture.minY && old.minY + 43 <= source.capture.maxY
-        let newHeader = new.minY >= destination.capture.minY && new.minY + 43 <= destination.capture.maxY
+        // A folded card has no gutter or body. Do not sample the gap below
+        // its rounded corners while splitting or merging columns.
+        let headerHeight = min(43, old.height, new.height)
+        guard headerHeight > 0 else { return }
+        let oldHeader = old.minY >= source.capture.minY && old.minY + headerHeight <= source.capture.maxY
+        let newHeader = new.minY >= destination.capture.minY && new.minY + headerHeight <= destination.capture.maxY
         let useOld = oldHeader && (!newHeader || old.width < new.width)
         let board = useOld ? source : destination
         let rect = useOld ? old : new
         if oldHeader || newHeader {
             let scale = CGFloat(board.image.width) / board.capture.width
-            let header = CGRect(x: rect.minX - board.capture.minX, y: rect.minY - board.capture.minY, width: rect.width, height: 43)
+            let header = CGRect(x: rect.minX - board.capture.minX, y: rect.minY - board.capture.minY, width: rect.width, height: headerHeight)
             card.contents = board.image.cropping(to: header.applying(CGAffineTransform(scaleX: scale, y: scale)))
             card.contentsScale = scale
-            card.contentsCenter = CGRect(x: 1 - 65 / rect.width, y: 41 / 43, width: 1 / rect.width, height: 1 / 43)
-        } else {
+            let controls = HubStagingHeaderMetrics.controlsWidth
+                + (rect.width >= HubStagingHeaderMetrics.disclosureThreshold ? 26 : 0)
+                + (rect.width >= HubStagingHeaderMetrics.dragHintThreshold ? 22 : 0)
+            card.contentsCenter = CGRect(x: 1 - controls / rect.width, y: 1 - 2 / headerHeight,
+                                         width: 1 / rect.width, height: 1 / headerHeight)
+        } else if new.height > 43 {
             // The header is scrolled out at both ends. A vertical strip of
             // the gutter still gives the visible body its normal material.
             let strip = CGRect(x: new.minX + 3, y: new.minY + 40, width: 1, height: new.height - 43)
@@ -181,6 +189,7 @@ struct HubStagingGridMove {
                 card.contents = destination.image.cropping(to: strip.applying(CGAffineTransform(scaleX: scale, y: scale)))
             }
         }
+        guard new.height > HubStagingHeaderMetrics.height else { return }
         guard let before = source.grid.panes[id], let after = destination.grid.panes[id] else {
             let empty = CGRect(x: new.minX + 6, y: new.minY + 40, width: new.width - 12, height: new.height - 42)
             if let body = destination.slice(empty, relativeTo: new.origin, contents: finalFiles) {

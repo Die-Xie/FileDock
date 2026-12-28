@@ -82,7 +82,7 @@ The following technical documents and most earlier release notes are currently i
 - [Code quality and performance review](docs/QUALITY_REVIEW.md)
 - [Release notes](docs/releases/)
 
-**2.0.0** adds independent staging tabs alongside the pinned tray. Choose **+ → New Staging Tab…** to create one. You can insert a staging column by dragging a card between two columns. It also speeds up dragging in large folders, browsing Recents and saving settings. [Release notes](docs/releases/v2.0.0.md).
+**2.1.0** adds projects and global search. Drag files to create tasks and drag titles to reschedule them. Click a card header to collapse it and keep dropping files onto it. [Release notes](docs/releases/v2.1.0.md).
 
 **1.36.5** fixes the Add Items picker flashing or disappearing and leaving the panel unable to hide automatically. Folder drops, undo/redo and natural type-bar transitions are retained. [Release notes](docs/releases/v1.36.5.md).
 

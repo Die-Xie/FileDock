@@ -3,7 +3,20 @@ import Combine
 import SwiftUI
 
 enum HubTodoDropTarget: Equatable {
-    case idle, browsing, create, task(UUID)
+    case idle, browsing, create, task(UUID), archive, shortcut, period(HubTodoPeriod), blank(String, Int)
+
+    var hint: String? {
+        switch self {
+        case .idle, .task: return nil
+        case .browsing: return L("拖到空白处新建，拖到任务附加")
+        case .archive: return L("停留展开已完成的待办")
+        case .shortcut: return L("松开新建，或拖到下方任务附加")
+        case .period(let period): return period.creationHint
+        case .create: return L("松开以创建待办")
+        case .blank(let name, let count):
+            return count == 1 ? L("松开新建「\(name)」") : L("松开新建待办，附加 \(count) 项")
+        }
+    }
 }
 
 private struct HubTodoReorderRegion {
@@ -16,6 +29,37 @@ private struct HubTodoReorderKey: PreferenceKey {
         let next = nextValue()
         value.rows.merge(next.rows, uniquingKeysWith: { _, new in new })
         if let viewport = next.viewport { value.viewport = viewport }
+    }
+}
+
+/// Anchor only the visible paperclip and filename, leaving the rest of the
+/// collapsed row available for reordering the task itself.
+private struct HubTodoStackBounds: PreferenceKey {
+    static var defaultValue: Anchor<CGRect>? { nil }
+    static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) {
+        value = nextValue() ?? value
+    }
+}
+
+@MainActor private struct HubTodoAttachmentStack: View {
+    let taskID: UUID
+    let urls: @MainActor () -> [URL]
+    let expand: @MainActor () -> Void
+    @Environment(\.hubInterfaceMotion) private var motion
+    @State private var hovered = false
+
+    var body: some View {
+        // The press identity is stable across a rename. Only the live URLs
+        // from the resolver are ever written to the pasteboard.
+        HubFileDragBridge(entryURL: URL(fileURLWithPath: "/filedock-todo-stack/" + taskID.uuidString, isDirectory: false),
+            context: HubFileDragContext(workspaceID: HubShortcutItem.todo.dragID, directory: nil),
+            isFileStack: true, sourceTodoID: taskID, selectedURLs: urls,
+            selectEntry: {}, onClick: { _ in expand() }, onOpen: {})
+            .background(RoundedRectangle(cornerRadius: 6)
+                .fill(Color.accentColor.opacity(hovered ? 0.12 : 0))
+                .animation(motion.feedback, value: hovered))
+            .onHover { hovered = $0 }
+            .help(L("拖动以送出全部附件，点按展开待办"))
     }
 }
 
@@ -108,7 +152,7 @@ private struct HubTodoDisclosure<Content: View>: View {
 /// shortened document can otherwise clamp a scrolled viewport back up, which
 /// makes the rows already on screen appear to slide down.
 @MainActor
-private final class HubTodoScrollPosition {
+final class HubTodoScrollPosition {
     weak var probe: NSView?
     weak var archiveHeader: NSView?
 
@@ -174,7 +218,15 @@ private enum HubTodoListItem: Identifiable {
     }
 }
 
-private extension HubTodoPeriod {
+extension HubTodoPeriod {
+    var creationHint: String {
+        switch self {
+        case .all: return L("松开以创建无日期待办")
+        case .today: return L("松开以创建今天的待办")
+        case .upcoming: return L("松开以创建明天的待办")
+        }
+    }
+
     static let hoverIDs = Dictionary(uniqueKeysWithValues: allCases.map { ($0, UUID()) })
 }
 
@@ -184,6 +236,7 @@ struct HubTodoView<MusicBar: View, Controls: View>: View {
     @ObservedObject var fileModel: HubModel
     var isPresented: Bool
     var dropTarget: HubTodoDropTarget
+    let scrollPosition: HubTodoScrollPosition
     var dropMotion: HubInterfaceMotion
     var hoverDelay: TimeInterval
     var hoverEnabled: Bool
@@ -193,6 +246,8 @@ struct HubTodoView<MusicBar: View, Controls: View>: View {
     @Namespace private var periodSelection
     @State private var periodHover = HubWorkspaceHoverController()
     @State private var periodPointerOrigin: CGPoint?
+    @State private var schedulingID: UUID?
+    @State private var scheduleTarget: HubTodoPeriod?
     private var period: HubTodoPeriod { store.period }
     private var tagFilter: UUID? { store.tagFilter }
     private enum Input: Hashable { case rename }
@@ -205,7 +260,6 @@ struct HubTodoView<MusicBar: View, Controls: View>: View {
     @State private var draftStarted = false
     @State private var expanded: UUID?
     @State private var editorHeights: [UUID: CGFloat] = [:]
-    @State private var scrollPosition = HubTodoScrollPosition()
     @State private var retainedScrollSpace: CGFloat = 0
     @State private var selection = HubTodoSelection()
     @State private var selecting = false
@@ -389,12 +443,32 @@ struct HubTodoView<MusicBar: View, Controls: View>: View {
             advanceCompletionMoves()
         }
         .onChange(of: dropTarget) { if $0 != .idle && composerOpen { closeComposer() } }
+        .onReceive(NotificationCenter.default.publisher(for: hubWorkspaceDragDidBegin)) { _ in
+            guard let drag = HubWorkspaceDragState.current, drag.domain == .todo, isPresented,
+                  let task = store.task(drag.workspaceID), task.completedAt == nil else { return }
+            periodHover.cancel()
+            schedulingID = task.id
+        }
+        .onReceive(NotificationCenter.default.publisher(for: hubWorkspaceDragDidEnd)) { _ in
+            guard schedulingID != nil else { return }
+            scheduleTarget = nil
+            schedulingID = nil
+            periodPointerOrigin = NSEvent.mouseLocation
+        }
+        .task(id: dropTarget == .archive) {
+            guard dropTarget == .archive, !showCompleted, isPresented else { return }
+            do { try await Task.sleep(nanoseconds: 400_000_000) } catch { return }
+            guard !Task.isCancelled else { return }
+            setCompletedExpanded(true, animated: true)
+        }
         .onChange(of: visible.map(\.id)) { ids in
             if let expanded, !ids.contains(expanded) { self.expanded = nil }
             if let renamingID, !ids.contains(renamingID) { cancelRename() }
         }
         .onChange(of: isPresented) {
             if !$0 {
+                schedulingID = nil
+                scheduleTarget = nil
                 closeComposer(); cancelRename(); focusedAttachment = nil; endSelection()
                 retainedScrollSpace = 0
                 restoreFocus = nil
@@ -422,24 +496,50 @@ struct HubTodoView<MusicBar: View, Controls: View>: View {
                 .modifier(HubFileContentLift(distance: 3))
             HStack(spacing: 2) {
                 ForEach(HubTodoPeriod.allCases) { value in
+                    let active = schedulingID == nil ? period == value : scheduleTarget == value
+                    let targeted = scheduleTarget == value || dropTarget == .period(value)
                     Button {
                         periodHover.cancel()
                         if period != value { store.period = value }
                     } label: {
-                        Text(value.title)
+                        ZStack {
+                            Text(value.title).opacity(schedulingID == nil ? 1 : 0).accessibilityHidden(schedulingID != nil)
+                            Text(value.scheduleLabel).opacity(schedulingID == nil ? 0 : 1).accessibilityHidden(schedulingID == nil)
+                        }
                             .font(.callout.weight(.medium)).lineLimit(1)
                             .padding(.horizontal, 8).padding(.vertical, 5)
-                            .foregroundStyle(period == value ? Color.accentColor : Color.secondary)
-                            .background(HubSelectionBackdrop(selected: period == value, namespace: periodSelection,
+                            .foregroundStyle(active ? Color.accentColor : Color.secondary)
+                            .background(HubSelectionBackdrop(selected: active, namespace: periodSelection,
                                 cornerRadius: 5, fill: .accentColor.opacity(0.13)))
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 5)
+                            .strokeBorder(Color.accentColor.opacity(targeted ? 0.75 : 0))
+                            .animation(dropMotion.feedback, value: targeted)
+                            .allowsHitTesting(false)
+                        if let schedulingID, isPresented {
+                            HubTodoDateDrop(taskID: schedulingID, period: value, targeted: { inside in
+                                if inside { scheduleTarget = value }
+                                else if scheduleTarget == value { scheduleTarget = nil }
+                            }, perform: { id in
+                                guard fileModel.isTodoWorkspace, isPresented, !selecting, !store.loadFailed else { return false }
+                                return withAnimation(dropMotion.selection) { value.reschedule(id, in: store, now: Date()) }
+                            })
+                        }
+                    }
+                    .anchorPreference(key: HubFileDropRegionKey.self, value: .bounds) { anchor in
+                        guard let id = HubTodoPeriod.hoverIDs[value] else { return [:] }
+                        return [.todoPeriod(id): anchor]
+                    }
                     .accessibilityAddTraits(period == value ? .isSelected : [])
                     .onContinuousHover(coordinateSpace: .local) { updatePeriodHover($0, target: value) }
                 }
             }
             .animation(motion.selection, value: period)
+            .animation(dropMotion.feedback, value: schedulingID)
+            .animation(dropMotion.feedback, value: scheduleTarget)
             .padding(2)
             .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 7))
             .onAppear { periodPointerOrigin = NSEvent.mouseLocation }
@@ -492,7 +592,12 @@ struct HubTodoView<MusicBar: View, Controls: View>: View {
 
     private func floatingCreation(maxHeight: CGFloat) -> some View {
         let dragging = dropTarget != .idle
-        let overAdd = dropTarget == .create
+        let overAdd: Bool = {
+            switch dropTarget {
+            case .create, .blank: return true
+            default: return false
+            }
+        }()
         return ZStack(alignment: .bottomTrailing) {
             if composerOpen && !dragging {
                 HubTodoComposer(store: store, draft: $draft, maxHeight: maxHeight,
@@ -502,8 +607,9 @@ struct HubTodoView<MusicBar: View, Controls: View>: View {
                     .transition(.offset(y: 4).combined(with: .opacity))
             }
             HStack(spacing: 9) {
-                if dragging {
-                    Text(overAdd ? L("松开以创建待办") : L("拖到加号新建，拖到任务附加"))
+                if let hint = scheduleTarget == .all ? L("松开移除日期和提醒") : dropTarget.hint {
+                    Text(hint)
+                        .truncationMode(.middle)
                         .font(.caption.weight(.medium)).lineLimit(1)
                         .padding(.horizontal, 10).padding(.vertical, 6)
                         .background(.regularMaterial, in: Capsule())
@@ -609,6 +715,9 @@ struct HubTodoView<MusicBar: View, Controls: View>: View {
                         }
                     }
                 }
+                .transformAnchorPreference(key: HubFileDropRegionKey.self, value: .bounds) { regions, anchor in
+                    if !items.isEmpty { regions[.todoList] = anchor }
+                }
                 .padding(.horizontal, 12).padding(.top, 5).padding(.bottom, 64 + retainedScrollSpace)
                 .background(HubTodoScrollProbe(position: scrollPosition))
             }
@@ -674,6 +783,7 @@ struct HubTodoView<MusicBar: View, Controls: View>: View {
         }
         .buttonStyle(.plain)
         .background(HubTodoScrollProbe(position: scrollPosition, archiveHeader: true))
+        .anchorPreference(key: HubFileDropRegionKey.self, value: .bounds) { showCompleted ? [:] : [.todoArchive: $0] }
         .accessibilityIdentifier("filedock.todo.completed")
         .accessibilityValue(showCompleted ? L("已展开") : L("已收起"))
     }
@@ -849,12 +959,23 @@ struct HubTodoView<MusicBar: View, Controls: View>: View {
                     .buttonStyle(.plain)
                     .disabled(isMoving)
                     .help(task.title)
-                    .overlay {
+                    .overlayPreferenceValue(HubTodoStackBounds.self) { stackBounds in
                         if !isMoving && !selecting && renamingID == nil && !composerOpen {
                             HubWorkspaceDragBridge(workspaceID: task.id, title: task.title, domain: .todo,
                                 symbol: "checklist", acceptsReorderDrops: false,
                                 onSelect: { activateTask(task, isExpanded: isExpanded, selectable: selectable) },
                                 onReorder: { _, _, _ in }, onDragStateChanged: { _ in })
+                                .overlay {
+                                    if !isExpanded, let stackBounds {
+                                        GeometryReader { geometry in
+                                            let rect = geometry[stackBounds].insetBy(dx: -5, dy: -6)
+                                            HubTodoAttachmentStack(taskID: task.id, urls: { stackURLs(for: task) },
+                                                expand: { activateTask(task, isExpanded: false, selectable: selectable) })
+                                                .frame(width: rect.width, height: rect.height)
+                                                .position(x: rect.midX, y: rect.midY)
+                                        }
+                                    }
+                                }
                         }
                     }
                     taskMenu(task).disabled(isMoving)
@@ -887,6 +1008,22 @@ struct HubTodoView<MusicBar: View, Controls: View>: View {
                 }
                 .animation(dropMotion.feedback, value: targeted)
         }
+    }
+
+    // FileDragBridge invokes this once after the drag threshold. Recheck the
+    // entire snapshot, as relinking can preserve an attachment's UUID.
+    private func stackURLs(for task: HubTodo) -> [URL] {
+        guard fileModel.isTodoWorkspace, !store.loadFailed, !selecting, expanded != task.id,
+              store.task(task.id)?.attachments == task.attachments else { return [] }
+        var files: [URL] = []
+        for attachment in task.attachments {
+            guard let url = attachment.resolve(), url.isFileURL else {
+                store.message = L("附件找不到，可重新关联文件。")
+                return []
+            }
+            files.append(url)
+        }
+        return files
     }
 
     private func activateTask(_ task: HubTodo, isExpanded: Bool, selectable: [UUID]) {
@@ -991,6 +1128,7 @@ struct HubTodoView<MusicBar: View, Controls: View>: View {
                     }
                 }
                 .font(.caption).foregroundStyle(.secondary)
+                .anchorPreference(key: HubTodoStackBounds.self, value: .bounds) { $0 }
                 .frame(width: fileWidth, alignment: .leading)
                 .help(files.prefix(4).map(\.name).joined(separator: "\n"))
             }
@@ -1731,7 +1869,8 @@ private struct HubTodoEditor: View {
             if !task.attachments.isEmpty {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 158), alignment: .leading)], alignment: .leading, spacing: 5) {
                     ForEach(task.attachments) { attachment in
-                        HubTodoAttachmentTile(attachment: attachment, fileModel: fileModel,
+                        HubTodoAttachmentTile(taskID: task.id, attachment: attachment, fileModel: fileModel,
+                            attachmentSelectionCount: attachmentSelection.count,
                             renaming: Binding(get: { renamingAttachment == attachment.id }, set: { renamingAttachment = $0 ? attachment.id : nil }),
                             onTrash: { pendingAttachmentTrash = selectedFiles(for: attachment) },
                             selected: attachmentSelection.contains(attachment.id),
@@ -1920,8 +2059,10 @@ private struct HubTodoDateEditor: View {
 
 @MainActor
 private struct HubTodoAttachmentTile: View {
+    let taskID: UUID
     let attachment: HubTodoAttachment
     @ObservedObject var fileModel: HubModel
+    let attachmentSelectionCount: Int
     @Binding var renaming: Bool
     let onTrash: () -> Void
     let selected: Bool
@@ -1966,7 +2107,10 @@ private struct HubTodoAttachmentTile: View {
         .overlay {
             if let url, !renaming {
                 HubFileDragBridge(entryURL: url, context: HubFileDragContext(workspaceID: HubShortcutItem.todo.dragID, directory: nil),
-                    selectedURLs: selectedURLs, selectEntry: onSelect, onClick: onClick, onOpen: open)
+                    sourceTodoID: taskID, selectedURLs: {
+                        let files = selectedURLs()
+                        return selected && files.count != attachmentSelectionCount ? [] : files
+                    }, selectEntry: onSelect, onClick: onClick, onOpen: open)
             } else if !renaming {
                 Color.clear.contentShape(Rectangle())
                     .onTapGesture { onClick(NSApp.currentEvent?.modifierFlags ?? []) }
@@ -1979,6 +2123,7 @@ private struct HubTodoAttachmentTile: View {
         .accessibilityAction(named: L("快速查看"), onPreview)
         .contextMenu {
             HubTodoAttachmentMenu(model: fileModel, urls: selectedURLs(),
+                allowsLinkedReveal: !selected || attachmentSelectionCount == 1,
                 onRename: { onSelect(); renaming = true }, onTrash: onTrash,
                 onFolderStyle: { folderStyleEntry = $0 })
             Divider()

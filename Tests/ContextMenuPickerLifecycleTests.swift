@@ -121,17 +121,21 @@ import SwiftUI
         model.stageFiles([file])
         model.openStagingWorkspace()
         settle()
-        guard let item = descendants(host).compactMap({ $0 as? HubFileDragBridge.FileDragView }).first(where: { $0.entryURL == file }) else {
-            preconditionFailure("Missing real staged file")
+        func menu(forStack: Bool) -> NSMenu {
+            guard let item = descendants(host).compactMap({ $0 as? HubFileDragBridge.FileDragView })
+                .first(where: { $0.entryURL == file && $0.isFileStack == forStack && !$0.visibleRect.isEmpty }) else {
+                preconditionFailure("Missing staged file or stack")
+            }
+            let rect = host.convert(item.bounds.intersection(item.visibleRect), from: item)
+            let event = NSEvent.mouseEvent(with: .rightMouseDown,
+                location: host.convert(NSPoint(x: rect.midX, y: rect.midY), to: nil), modifierFlags: [], timestamp: 0,
+                windowNumber: browser.windowNumber, context: nil, eventNumber: 2, clickCount: 1, pressure: 1)!
+            app.injectedEvent = event
+            defer { app.injectedEvent = nil }
+            guard let menu = host.menu(for: event) else { preconditionFailure("Missing staged context menu") }
+            return menu
         }
-        let rect = host.convert(item.bounds.intersection(item.visibleRect), from: item)
-        let event = NSEvent.mouseEvent(with: .rightMouseDown,
-            location: host.convert(NSPoint(x: rect.midX, y: rect.midY), to: nil), modifierFlags: [], timestamp: 0,
-            windowNumber: browser.windowNumber, context: nil, eventNumber: 2, clickCount: 1, pressure: 1)!
-        app.injectedEvent = event
-        let fileMenu = host.menu(for: event)
-        app.injectedEvent = nil
-        guard let fileMenu else { preconditionFailure("Missing real staged file context menu") }
+        let fileMenu = menu(forStack: false)
         func action(_ title: String, in menu: NSMenu) -> (NSMenu, Int)? {
             if let index = menu.items.firstIndex(where: { $0.title == title }) { return (menu, index) }
             for item in menu.items {
@@ -143,9 +147,17 @@ import SwiftUI
             guard let (menu, index) = action(title, in: fileMenu) else { preconditionFailure("Missing \(title)") }
             check(menu, at: index)
         }
+        let stackMenu = menu(forStack: true)
+        for title in ["拷贝整组文件", "共享整组文件…", "压缩整组文件"] {
+            precondition(action(title, in: stackMenu) != nil && action(title, in: fileMenu) == nil)
+        }
+        for title in ["复制整组到…", "移动整组到…"] {
+            guard let (menu, index) = action(title, in: stackMenu) else { preconditionFailure("Missing \(title)") }
+            check(menu, at: index)
+        }
         precondition(model.stagedURLs.map(\.path) == [file.path], "Cancelling transfer must retain staged references")
-        precondition(launchModes.count == 9 && launchModes.allSatisfy { $0 == .default })
-        print("PASS: actual grid/list/column background menu actions wait for tracking to finish; nine real add/transfer/open-with pickers stay above browser and cancel without retained modal state, geometry or pin changes")
+        precondition(launchModes.count == 11 && launchModes.allSatisfy { $0 == .default })
+        print("PASS: actual grid/list/column background menu actions wait for tracking to finish; eleven real add/transfer/open-with pickers stay above browser and cancel without retained modal state, geometry or pin changes")
         print("LIMIT: native target/action and visible picker lifecycle are exercised without synthesizing WindowServer menu input; installed hover/auto-hide needs UI verification")
     }
 }

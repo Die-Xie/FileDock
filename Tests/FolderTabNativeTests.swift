@@ -42,6 +42,9 @@ import SwiftUI
         try fm.createDirectory(at: incoming, withIntermediateDirectories: true)
         let child = incoming.appendingPathComponent("unchanged.svg")
         try Data("<svg/>".utf8).write(to: child)
+        let sibling = incoming.appendingPathComponent("second.txt")
+        let siblingBytes = Data("second file".utf8)
+        try siblingBytes.write(to: sibling)
         for split in [false, true] {
             for local in [false, true] {
                 let model = HubModel(storageURL: root.appendingPathComponent("config-\(split)-\(local).json"), directoryLoader: FolderTabLoader())
@@ -150,6 +153,15 @@ import SwiftUI
                     "A local file at a tab edge after navigation remains a file transfer, never a create-tab operation")
                 precondition(model.fileOperationsInProgress == 0 && model.tabWorkspaces.count == 3)
                 native.draggingExited(fileInfo)
+                let batchSource = HubFileDragBridge.FileDragView(frame: .zero)
+                batchSource.entryURL = child
+                batchSource.isFileStack = true
+                batchSource.sourceTodoID = split ? UUID() : nil
+                batchSource.dragContext = .init(workspaceID: split ? HubShortcutItem.todo.dragID : UUID(), directory: nil)
+                let stack = batchSource.dragPayload(for: [child, sibling])
+                precondition(stack.copyOnly && stack.urls == [child, sibling])
+                precondition(native.operation?(CGPoint(x: edge.midX, y: edge.midY), stack.urls, stack, false) == .copy,
+                             "Staging and task stacks must preserve originals even if a destination suggests moving")
                 fileInfo.draggingSourceOperationMask = .copy
                 fileInfo.draggingLocation = native.convert(CGPoint(x: edge.midX, y: edge.midY), to: nil)
                 precondition(native.draggingEntered(fileInfo) == .copy)
@@ -162,11 +174,127 @@ import SwiftUI
                 precondition(copiedBytes == sourceBytes, "Cross-tab copy preserves SVG bytes")
                 try fm.removeItem(at: copied)
                 HubFileDragState.end(fileSession); fileBoard.releaseGlobally()
+                if local {
+                    // Exercise the complete receive path with a permissive mask:
+                    // the captured stack must still force a copy.
+                    let batchBoard = NSPasteboard.withUniqueName()
+                    HubFileDragState.begin(stack, source: batchSource)
+                    batchBoard.writeObjects(stack.urls.map { HubFileDragData.pasteboardItem(for: $0, sessionID: stack.id) })
+                    HubFileDragState.bind(pasteboard: batchBoard, for: stack.id)
+                    settle(host)
+                    let batchInfo = FolderTabInfo(board: batchBoard, source: batchSource)
+                    batchInfo.numberOfValidItemsForDrop = stack.urls.count
+                    batchInfo.draggingDestinationWindow = window
+                    let tab = descendants(host).compactMap { $0 as? HubWorkspaceDragBridge.WorkspaceDragView }.first { $0.workspaceID == b.id }!
+                    batchInfo.draggingLocation = tab.convert(CGPoint(x: tab.bounds.midX, y: tab.bounds.midY), to: nil)
+                    precondition(native.draggingEntered(batchInfo) == .copy && native.prepareForDragOperation(batchInfo))
+                    precondition(native.performDragOperation(batchInfo))
+                    HubFileDragState.end(stack.id)
+                    batchBoard.releaseGlobally()
+                    for _ in 0..<400 where model.fileOperationsInProgress > 0 { try await Task.sleep(nanoseconds: 5_000_000) }
+                    let after = try Data(contentsOf: child), copy = try Data(contentsOf: copied)
+                    precondition(after == sourceBytes && copy == sourceBytes)
+                    let copiedSibling = root.appendingPathComponent(sibling.lastPathComponent)
+                    let siblingAfter = try Data(contentsOf: sibling), siblingCopy = try Data(contentsOf: copiedSibling)
+                    precondition(siblingAfter == siblingBytes && siblingCopy == siblingBytes)
+                    try fm.removeItem(at: copied)
+                    try fm.removeItem(at: copiedSibling)
+                }
                 window.contentView = nil; window.close()
             }
         }
         try await testTodoDrops(root, incoming: incoming)
+        try await testTodoCreationTargets(root, incoming: child)
         print("PASS: actual HubView tab-gap native routing/guidance, Finder/local URL inputs, center spring cancellation, notch exclusion, copy-only proposals, exact inserted position, unchanged source and stable receiver in floating/embedded layouts")
+    }
+    @MainActor private static func testTodoCreationTargets(_ root: URL, incoming: URL) async throws {
+        let model = HubModel(storageURL: root.appendingPathComponent("todo-targets.json"), directoryLoader: FolderTabLoader())
+        model.settings.qqMusicEnabled = false
+        model.settings.switchDelay = 0.15
+        model.setTodoShortcutVisible(true)
+        let store = HubTodoStore(url: model.todoStorageURL)
+        let original = store.document
+        let presentation = HubPresentationState()
+        presentation.previewVisible = true
+        var feedback: HubFileDropFeedback?
+        let host = NSHostingView(rootView: HubView(model: model, presentation: presentation, music: HubQQMusicController(),
+            onSettings: {}, onClose: {}, todos: store, onFileDropFeedbackChanged: { feedback = $0 }))
+        let window = TodoTestWindow(contentRect: CGRect(x: 0, y: 0, width: 760, height: 500),
+                                    styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally(); window.contentView = nil; window.close() }
+        board.writeObjects([incoming as NSURL])
+        let info = FolderTabInfo(board: board, source: nil)
+        info.draggingDestinationWindow = window
+        settle(host)
+        let native = descendants(host).compactMap { $0 as? HubNativeFileDropBridge.DestinationView }.first!
+        let middle = NSPoint(x: native.bounds.midX, y: native.bounds.midY)
+        info.draggingLocation = native.convert(middle, to: nil)
+        precondition(native.draggingEntered(info) == .copy && feedback?.action == .todoCreate)
+        guard let blank = feedback?.rect, blank.width > native.bounds.width * 0.8, blank.contains(middle) else {
+            preconditionFailure("Empty to-do list must expose its blank viewport")
+        }
+        for point in [NSPoint(x: native.bounds.minX + 2, y: middle.y), NSPoint(x: middle.x, y: blank.maxY + 8)] {
+            info.draggingLocation = native.convert(point, to: nil)
+            precondition(native.draggingUpdated(info).isEmpty, "Gutters and footer are not creation targets")
+        }
+
+        // Locate the real control bounds in either language without relying on text widths.
+        var controls: [HubTodoPeriod: NSPoint] = [:]
+        for y in stride(from: blank.minY - 4, to: native.bounds.minY, by: -8) {
+            for x in stride(from: native.bounds.minX + 12, to: native.bounds.midX, by: 12) {
+                let point = NSPoint(x: x, y: y)
+                guard native.contains(point), native.operation?(point, [incoming], nil, false) == .copy,
+                      let hit = feedback, hit.action == .todoCreate,
+                      let period = HubTodoPeriod.allCases.first(where: { $0.creationHint == hit.title }) else { continue }
+                controls[period] = NSPoint(x: hit.rect.midX, y: hit.rect.midY)
+            }
+            if controls.count == HubTodoPeriod.allCases.count { break }
+        }
+        precondition(controls.count == HubTodoPeriod.allCases.count)
+        native.draggingExited(info)
+        func enter(_ period: HubTodoPeriod) {
+            info.draggingLocation = native.convert(controls[period]!, to: nil)
+            precondition(native.draggingEntered(info) == .copy && feedback?.title == period.creationHint)
+        }
+        enter(.upcoming)
+        native.draggingExited(info)
+        try await Task.sleep(nanoseconds: 300_000_000)
+        precondition(feedback == nil && store.period == .all && store.document == original && !store.attaching,
+                     "Exiting before dwell cancels the switch and cannot create a task")
+        enter(.today)
+        for _ in 0..<100 where store.period != .today { try await Task.sleep(nanoseconds: 10_000_000) }
+        settle(host)
+        precondition(store.period == .today && store.document == original && !store.attaching,
+                     "Hover changes only the period until the file is released")
+
+        func drop(expect period: HubTodoPeriod) async throws {
+            let before = store.tasks
+            let now = Date()
+            precondition(native.prepareForDragOperation(info) && native.performDragOperation(info))
+            for _ in 0..<400 where store.attaching { try await Task.sleep(nanoseconds: 5_000_000) }
+            guard let created = store.tasks.first else { preconditionFailure("Missing new task") }
+            precondition(!store.attaching && store.tasks.dropFirst().elementsEqual(before))
+            precondition(created.attachments.map(\.path) == [incoming.path] && store.period == period)
+            let calendar = HubTodoDeadline.localCalendar
+            let day = calendar.date(byAdding: .day, value: period == .today ? 0 : 1, to: now)!
+            precondition(created.deadline == HubTodoDeadline(day, timed: false, calendar: calendar))
+            native.draggingEnded(info)
+            presentation.setFileDragActive(false)
+            settle(host)
+        }
+        info.draggingLocation = native.convert(middle, to: nil)
+        precondition(native.draggingUpdated(info) == .copy && feedback?.rect == blank)
+        try await drop(expect: .today)
+        for period in [HubTodoPeriod.upcoming, .today] {
+            enter(period)
+            precondition(store.period != period, "Release before spring loading has switched the filter")
+            try await drop(expect: period)
+        }
+        precondition(store.tasks.count == 3 && FileManager.default.fileExists(atPath: incoming.path))
+        print("PASS: blank creation, period hover and cancellation, immediate today/tomorrow drops and unchanged source")
     }
     @MainActor private static func testTodoDrops(_ root: URL, incoming: URL) async throws {
         let model = HubModel(storageURL: root.appendingPathComponent("todo-native.json"), directoryLoader: FolderTabLoader())
@@ -240,17 +368,22 @@ import SwiftUI
             settle(host)
         }
 
-        func target(_ action: HubFileDropPlan.Action, title: String? = nil, x: CGFloat? = nil) -> NSPoint? {
+        func target(_ action: HubFileDropPlan.Action, title: String? = nil, x: CGFloat? = nil, width: CGFloat? = nil) -> NSPoint? {
             for y in stride(from: native.bounds.minY, to: native.bounds.maxY, by: 2) {
                 let point = NSPoint(x: x ?? native.bounds.midX, y: y)
                 guard native.contains(point), native.operation?(point, [incoming], nil, false) == .copy,
-                      feedback?.action == action, title == nil || feedback?.title == title else { continue }
+                      feedback?.action == action, title == nil || feedback?.title == title,
+                      width == nil || feedback?.rect.width == width else { continue }
                 return point
             }
             return nil
         }
         let row = target(.todoAttach, title: "整理项目资料")!
         let initialFrame = feedback!.rect
+        let sameTask = HubFileDragPayload(id: UUID(), context: .init(workspaceID: HubShortcutItem.todo.dragID, directory: nil),
+            urls: [incoming], sourceTodoID: task, copyOnly: true)
+        precondition(native.operation?(row, [incoming], sameTask, false).isEmpty == true)
+        precondition(native.receive?([incoming], sameTask, row, false) == false && !store.attaching)
         info.draggingLocation = native.convert(row, to: nil)
         precondition(native.draggingUpdated(info) == .copy && native.prepareForDragOperation(info))
         precondition(native.performDragOperation(info))
@@ -302,8 +435,11 @@ import SwiftUI
         let collapsedFrame = feedback!.rect
         precondition(abs(initialFrame.minY - collapsedFrame.minY) < 1 && abs(initialFrame.height - collapsedFrame.height) < 1,
                      "When the previous details close, the title should stay at its original top and row height")
-        precondition(target(.todoCreate) == nil, "The removed full-width banner must not receive drops")
-        let creation = target(.todoCreate, x: native.bounds.maxX - 39)!
+        let rowCenter = NSPoint(x: collapsedFrame.midX, y: collapsedFrame.midY)
+        precondition(native.operation?(rowCenter, [incoming], nil, false) == .copy &&
+                     feedback?.action == .todoAttach && feedback?.title == "整理项目资料",
+                     "Blank-space creation must never obscure existing task rows")
+        let creation = target(.todoCreate, x: native.bounds.maxX - 39, width: 42)!
         guard let ball = feedback?.rect else { preconditionFailure("Missing floating action geometry") }
         precondition(ball.width == 42 && ball.height == 42 && creation.x > native.bounds.midX)
         let corner = NSPoint(x: ball.minX + 1, y: ball.minY + 1)
@@ -362,6 +498,22 @@ import SwiftUI
         clip.scroll(to: CGPoint(x: clip.bounds.minX, y: top))
         scroll.reflectScrolledClipView(clip)
         settle(host)
+        // A stationary drag at the viewport edge should scroll only after a dwell.
+        let viewport = native.convert(clip.bounds, from: clip)
+        let edge = CGPoint(x: viewport.midX, y: viewport.maxY - 4)
+        let scrollStart = scroll.documentVisibleRect.minY
+        _ = native.operation?(edge, [incoming], nil, false)
+        precondition(abs(scrollStart - scroll.documentVisibleRect.minY) < 1)
+        for _ in 0..<8 {
+            try await Task.sleep(nanoseconds: 50_000_000)
+            _ = native.operation?(edge, [incoming], nil, false)
+        }
+        precondition(abs(scrollStart - scroll.documentVisibleRect.minY) > 5, "Dragging near the lower edge must scroll")
+        native.draggingExited(info)
+        presentation.setFileDragActive(false)
+        clip.scroll(to: CGPoint(x: clip.bounds.minX, y: top))
+        scroll.reflectScrolledClipView(clip)
+        settle(host)
         let ids = Set(store.tasks.map(\.id))
         precondition(sendCommand("\r", code: 36))
         precondition(store.tasks.allSatisfy { $0.completedAt != nil },
@@ -399,6 +551,22 @@ import SwiftUI
         }
         let closedHeight = document.bounds.height
         let disclosure = CGPoint(x: 64, y: host.bounds.height - 123)
+        info.draggingLocation = disclosure
+        let beforeHover = store.document
+        precondition(native.draggingEntered(info).isEmpty, "A section header is never a drop destination")
+        native.draggingExited(info)
+        try await Task.sleep(nanoseconds: 460_000_000)
+        precondition(store.document == beforeHover && document.bounds.height == closedHeight)
+        _ = native.draggingEntered(info)
+        try await Task.sleep(nanoseconds: 700_000_000)
+        settle(host)
+        precondition(document.bounds.height > closedHeight + 200 && store.document == beforeHover,
+                     "Dwelling over Completed reveals rows without changing the task list")
+        native.draggingExited(info)
+        presentation.setFileDragActive(false)
+        click(disclosure)
+        try await Task.sleep(nanoseconds: 350_000_000)
+        settle(host)
         click(disclosure)
         try await Task.sleep(nanoseconds: 350_000_000)
         settle(host)

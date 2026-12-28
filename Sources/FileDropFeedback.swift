@@ -5,7 +5,7 @@ import SwiftUI
 enum HubFileDropRegion: Hashable {
     case content, workspace(UUID), staging, airDrop, item(URL), tabViewport(UUID)
     case header, headerControls, headerMusic, colorLabel(Int)
-    case todoShortcut, todoTask(UUID), todoCreate, todoViewport
+    case todoShortcut, todoTask(UUID), todoCreate, todoViewport, todoList, todoBlank, todoArchive, todoPeriod(UUID)
     case stagingGroup(UUID?), stagingRows(UUID?)
 
     func visibleFrame(in regions: [Self: CGRect]) -> CGRect {
@@ -14,7 +14,7 @@ enum HubFileDropRegion: Hashable {
         switch self {
         case .stagingGroup:
             return regions[.content].map { frame.intersection($0) } ?? .null
-        case .todoTask:
+        case .todoTask, .todoArchive:
             return regions[.todoViewport].map { frame.intersection($0) } ?? .null
         default:
             return frame
@@ -28,18 +28,20 @@ enum HubFileDropRegion: Hashable {
         if let ball = regions[.todoCreate], ball.contains(point) {
             let radius = min(ball.width, ball.height) / 2
             if hypot(point.x - ball.midX, point.y - ball.midY) <= radius { return .todoCreate }
+            return nil
         }
         // Header destinations take priority over the content only at boundaries.
         var card: Self?
         for region in regions.keys {
             switch region {
-            case .workspace, .staging, .colorLabel, .todoShortcut, .todoTask:
+            case .workspace, .staging, .colorLabel, .todoShortcut, .todoTask, .todoPeriod, .todoArchive:
                 if region.visibleFrame(in: regions).contains(point) { return region }
             case .stagingGroup:
                 if region.visibleFrame(in: regions).contains(point) { card = region }
             default: break
             }
         }
+        if regions[.todoBlank]?.contains(point) == true { return .todoBlank }
         return card ?? (regions[.content]?.contains(point) == true ? .content : nil)
     }
 
@@ -110,7 +112,7 @@ struct HubFileDropFeedback: Equatable {
         if action == .stageInGroup { return L("松开将 \(count) 项归入「\(title)」") }
         if action == .groupedReorderBlocked { return L("只能在同一群组内调整顺序") }
         if action == .todoAttach { return L("松开以附加到「\(title)」") }
-        if action == .todoCreate { return L("松开以创建待办") }
+        if action == .todoCreate { return title }
         if action == .createWorkspace { return L("松开以将文件夹添加为标签 · 数量：\(count)") }
         if action == .colorLabel { return L("松开以设置 \(count) 项的颜色标签：\(title)") }
         if action == .colorLabelMove { return L("松开以移入并设色 \(count) 项 · \(title)；当前文件夹内仅设色") }

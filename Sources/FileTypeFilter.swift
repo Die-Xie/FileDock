@@ -44,6 +44,9 @@ struct HubFileTypeFilterBar: View {
             }.backgroundPreferenceValue(HubFileTypePlateKey.self) { anchors in
                 selectionPlate(anchors: anchors, target: selection == nil ? .all : .clear)
             }.modifier(HubFileTypeSegmentContainer()).fixedSize()
+            // At the minimum panel width, keep every color drop target usable.
+            moreMenu(markSelected: selection != nil, compact: true)
+                .modifier(HubFileTypeSegmentContainer()).fixedSize()
         }
         // Buttons adopt their final layout immediately. Only this decorative
         // surface and the text inside each fixed hit region interpolate.
@@ -127,7 +130,7 @@ struct HubFileTypeFilterBar: View {
         .anchorPreference(key: HubFileTypePlateKey.self, value: .bounds) { [.type(type): $0] }
     }
 
-    private func moreMenu(markSelected: Bool) -> some View {
+    private func moreMenu(markSelected: Bool, compact: Bool = false) -> some View {
         return Menu {
             Button { select(nil) } label: {
                 Label(L("全部类型（\(totalCount)）"), systemImage: selection == nil ? "checkmark" : "line.3.horizontal.decrease")
@@ -146,8 +149,9 @@ struct HubFileTypeFilterBar: View {
             Button(L("自定义快捷类型…")) { showsEditor = true }
             Button(L("恢复默认类型")) { onUpdateShortcuts(HubFileType.defaultShortcuts) }
         } label: {
-            Image(systemName: "ellipsis").font(.system(size: 11, weight: .medium))
-                .foregroundStyle(markSelected ? Color.primary : Color.secondary)
+            Image(systemName: compact ? (markSelected ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle") : "ellipsis")
+                .font(.system(size: compact ? 14 : 11, weight: .medium))
+                .foregroundStyle(markSelected ? (compact ? Color.accentColor : Color.primary) : Color.secondary)
                 .frame(width: 23, height: 24)
                 .contentShape(Rectangle())
         }

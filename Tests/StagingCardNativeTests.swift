@@ -65,7 +65,7 @@ import SwiftUI
             // after scrolling, especially under compiler load.
             for _ in 0..<20 {
                 if let view = descendants(host).compactMap({ $0 as? HubFileDragBridge.FileDragView })
-                    .first(where: { $0.entryURL.standardizedFileURL == url.standardizedFileURL && !$0.visibleRect.isEmpty }) {
+                    .first(where: { !$0.isFileStack && $0.entryURL.standardizedFileURL == url.standardizedFileURL && !$0.visibleRect.isEmpty }) {
                     return view
                 }
                 host.layoutSubtreeIfNeeded()
@@ -298,6 +298,84 @@ import SwiftUI
         model.selectedIDs = []
         previewDocument.scroll(.zero)
         settle(host)
+        func verifyCardEdgeScrolling() {
+            guard let board = inner.superview?.enclosingScrollView else { preconditionFailure("Missing outer board") }
+            let boardStart = board.contentView.bounds.origin
+            let clip = inner.contentView
+            let frame = router.convert(clip.bounds, from: clip)
+            let lower = CGPoint(x: frame.midX, y: frame.maxY - 3)
+            let upper = CGPoint(x: frame.midX, y: frame.minY + 3)
+            let original = six.map(\.url)
+            let source = row(original[0])
+            let payload = HubFileDragPayload(id: UUID(), context: source.dragContext, urls: [original[0]], folderURLs: [])
+            HubFileDragState.begin(payload, source: source)
+            func hover(_ point: CGPoint, ticks: Int, drag: HubFileDragPayload) {
+                for _ in 0..<ticks {
+                    _ = router.operation?(point, drag.urls, drag, false)
+                    RunLoop.main.run(until: Date().addingTimeInterval(0.04))
+                    host.layoutSubtreeIfNeeded()
+                }
+                precondition(board.contentView.bounds.origin == boardStart, "Reordering inside a card must leave the board still")
+            }
+            hover(lower, ticks: 1, drag: payload)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+            precondition(clip.bounds.minY < 1, "Passing over a card edge should not scroll")
+            hover(lower, ticks: 15, drag: payload)
+            precondition(clip.bounds.minY > 30 && clip.bounds.maxY >= previewDocument.bounds.maxY - 2,
+                         "Holding over the bottom edge must reveal the final row")
+            let bottom = clip.bounds.minY
+            for _ in 0..<19 {
+                hover(upper, ticks: 1, drag: payload)
+                if clip.bounds.minY < bottom - 2 { break }
+            }
+            let stopped = clip.bounds.minY
+            precondition(stopped < bottom - 2, "The opposite edge must reverse the scroll")
+            router.exited?()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.16))
+            precondition(abs(clip.bounds.minY - stopped) < 1 && feedback == nil, "Leaving the card stops its scroll")
+            hover(upper, ticks: 19, drag: payload)
+            precondition(clip.bounds.minY < 1)
+            router.exited?()
+            HubFileDragState.end(payload.id)
+            presentation.setFileDragActive(false)
+            precondition(model.visibleStagingBuckets[nil]?.map(\.url) == original, "Cancelling preserves file order")
+
+            // External files are looking for a destination card, so only
+            // the outer board should scroll, even with the inner list at rest.
+            let viewport = router.convert(board.contentView.bounds, from: board.contentView)
+            let edge = CGPoint(x: viewport.midX, y: viewport.maxY - 3)
+            for _ in 0..<18 {
+                _ = router.operation?(edge, [incoming], nil, false)
+                RunLoop.main.run(until: Date().addingTimeInterval(0.04))
+                host.layoutSubtreeIfNeeded()
+            }
+            let scrolled = board.contentView.bounds.minY
+            precondition(scrolled > boardStart.y + 5 && clip.bounds.minY < 1)
+            router.exited?()
+            presentation.setFileDragActive(false)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+            precondition(abs(board.contentView.bounds.minY - scrolled) < 1)
+            board.contentView.scroll(to: boardStart)
+            board.reflectScrolledClipView(board.contentView)
+            settle(host)
+
+            let drop = HubFileDragPayload(id: UUID(), context: source.dragContext, urls: payload.urls, folderURLs: [])
+            HubFileDragState.begin(drop, source: row(original[0]))
+            hover(lower, ticks: 19, drag: drop)
+            precondition(router.operation?(lower, drop.urls, drop, false) == .move && feedback?.insertion == true)
+            precondition(router.receive?(drop.urls, drop, lower, false) == true)
+            router.exited?()
+            HubFileDragState.end(drop.id)
+            presentation.setFileDragActive(false)
+            settle(host)
+            precondition(model.visibleStagingBuckets[nil]?.map(\.url) == Array(original.dropFirst()) + drop.urls,
+                         "A drop after scrolling must use the newly visible final row")
+            precondition(model.reorderStagingRows(drop.urls, in: nil, before: original[1]))
+            model.selectedIDs = []
+            previewDocument.scroll(.zero)
+            settle(host)
+        }
+        verifyCardEdgeScrolling()
         let first = row(six[0].url)
         let local = HubFileDragPayload(id: UUID(), context: first.dragContext, urls: [six[0].url], folderURLs: [])
         HubFileDragState.begin(local, source: first)
@@ -431,6 +509,81 @@ import SwiftUI
         router.currentEventIsLocalPress = { true }
         let headerPoint = host.superview!.convert(from, from: router)
         precondition(host.hitTest(headerPoint) === handle, "The actual card header must receive the initial press")
+        func stack(in frame: CGRect) -> HubFileDragBridge.FileDragView {
+            let point = CGPoint(x: frame.minX + HubStagingHeaderMetrics.stackWidth / 2, y: frame.minY + 19)
+            guard let stack = host.hitTest(host.superview!.convert(point, from: router)) as? HubFileDragBridge.FileDragView,
+                  stack.isFileStack else { preconditionFailure("The leading stack must drag files, not reorder the card") }
+            return stack
+        }
+        func verifyHeaderClick(_ url: URL, title: String) {
+            let original = cardFrame(url, title: title)
+            let point = CGPoint(x: original.midX, y: original.minY + HubStagingHeaderMetrics.height / 2)
+            let slots = model.stagingSlots
+            let files = model.stagedURLs
+            let selected = model.selectedIDs
+            let writes = model.configurationWriteCount
+            let surface = descendants(host).compactMap { ($0 as? HubStagingColumnGrip.GripView)?.surface }.first!
+            let frames = surface.placement!.cards
+            func press(drag: Bool = false) {
+                let hit = host.superview!.convert(point, from: router)
+                guard let header = host.hitTest(hit) as? HubStagingCardDragBridge.HandleView else {
+                    preconditionFailure("The blank middle of the header must receive clicks")
+                }
+                header.mouseDown(with: mouse(.leftMouseDown, at: point))
+                if drag {
+                    header.mouseDragged(with: mouse(.leftMouseDragged, at: CGPoint(x: point.x + 12, y: point.y)))
+                    header.mouseDragged(with: mouse(.leftMouseDragged, at: point))
+                }
+                header.mouseUp(with: mouse(.leftMouseUp, at: point))
+                settle(host)
+            }
+            press(drag: true)
+            precondition(cardFrame(url, title: title) == original, "Returning a drag to its origin must not toggle the card")
+            press()
+            precondition(router.operation?(point, [incoming], nil, false) == .copy)
+            guard let target = feedback, target.title == title, target.action == .stageInGroup,
+                  abs(target.rect.height - HubStagingHeaderMetrics.height) < 1 else {
+                preconditionFailure("A folded card keeps only its header as a drop target")
+            }
+            router.exited?()
+            presentation.setFileDragActive(false)
+            precondition(stack(in: target.rect).selectedURLs?().contains(url) == true)
+            let folded = surface.placement!.cards
+            precondition(frames.allSatisfy { folded[$0.key]?.minX == $0.value.minX },
+                         "Folding must not shuffle the automatic columns")
+            precondition(!descendants(host).compactMap { $0 as? HubFileDragBridge.FileDragView }
+                .contains { !$0.isFileStack && $0.entryURL == url && !$0.visibleRect.isEmpty })
+            press()
+            precondition(cardFrame(url, title: title) == original && model.stagingSlots == slots && model.stagedURLs == files,
+                         "Reopening restores the original layout and file order")
+            precondition(surface.placement!.cards == frames && model.selectedIDs == selected)
+            precondition(model.configurationWriteCount == writes, "Folding must not save the temporary geometry")
+        }
+        verifyHeaderClick(folder, title: name)
+        do {
+            let stack = stack(in: right)
+            let visible = model.visibleStagingBuckets[id]!.map(\.url)
+            precondition(stack.selectedURLs?() == visible && stack.folderURLsForDrag?(visible) == [folder])
+            precondition(stack.onTrash == nil && HubFileDragData.sourceOperations(for: .outsideApplication,
+                canTrash: false, isFileStack: stack.isFileStack) == .copy)
+            stack.selectEntry?()
+            precondition(model.selectedIDs.isEmpty && model.stagingSlots == beforeMove)
+            let point = center(stack)
+            let resolve = stack.selectedURLs
+            var resolutions = 0
+            stack.selectedURLs = { resolutions += 1; return [] }
+            stack.mouseDown(with: mouse(.leftMouseDown, at: point))
+            precondition(resolutions == 0, "A click must not prepare a full drag payload")
+            stack.mouseDragged(with: mouse(.leftMouseDragged, at: CGPoint(x: point.x + 10, y: point.y)))
+            precondition(resolutions == 1 && !HubFileDragState.isDragging && model.selectedIDs.isEmpty,
+                         "An invalidated group must never fall back to dragging the first row")
+            stack.selectedURLs = resolve
+            stack.mouseDown(with: mouse(.leftMouseDown, at: point))
+            stack.mouseUp(with: mouse(.leftMouseUp, at: point))
+            precondition(model.selectedIDs == Set(visible), "A click, unlike dragging, selects the visible group")
+            model.selectedIDs = []
+            settle(host)
+        }
         func testCardHeight() {
             let grip = descendants(host).compactMap { $0 as? HubStagingColumnGrip.GripView }
                 .first { $0.card != nil && $0.card?.id == nil }!
@@ -690,7 +843,8 @@ import SwiftUI
         let filteredSlots = model.stagingSlots
         model.search = "md"
         settle(host)
-        precondition(handle.hitTest(handlePoint) == nil && model.stagingSlots == filteredSlots)
+        verifyHeaderClick(research[1], title: "研究资料")
+        precondition(model.stagingSlots == filteredSlots)
         model.search = ""
         model.resetStagingArrangement()
         settle(host)
@@ -968,7 +1122,7 @@ import SwiftUI
         let uniqueFile = try document("Independent.txt")
         precondition(model.stageFiles([uniqueFile]))
         settle(host)
-        _ = row(uniqueFile)
+        verifyHeaderClick(uniqueFile, title: L("未分组"))
         precondition(model.visibleEntries.map(\.url) == [uniqueFile.standardizedFileURL])
         model.openStagingWorkspace()
         settle(host)
@@ -978,6 +1132,39 @@ import SwiftUI
         model.selectWorkspace(independent.id)
         settle(host)
         _ = row(uniqueFile)
+        do {
+            let extra = try document("Other.txt")
+            precondition(model.stageFiles([extra]))
+            let group = model.createStagingGroup(named: "Delivery", urls: [uniqueFile, extra])!
+            settle(host)
+            let grip = descendants(host).compactMap { $0 as? HubStagingColumnGrip.GripView }
+                .first { $0.card != nil && $0.card?.id == nil }!
+            let empty = grip.surface!.placement!.cards[nil]!
+            precondition(abs(empty.height - 94) < 1, "The automatic empty inbox should shrink to a compact drop target")
+            let inside = CGPoint(x: center(grip).x, y: center(grip).y - 23)
+            precondition(router.operation?(inside, [incoming], nil, false) == .copy &&
+                         feedback?.title == L("未分组") && feedback?.action == .stageInGroup)
+            router.exited?()
+            presentation.setFileDragActive(false)
+            var columns = model.stagingColumns
+            columns.setHeight(167, for: nil)
+            columns.setHeight(175, for: group)
+            precondition(model.setStagingColumns(columns))
+            settle(host)
+            precondition(abs(grip.surface!.placement!.cards[nil]!.height - 167) < 1)
+            verifyHeaderClick(uniqueFile, title: "Delivery")
+            precondition(abs(cardFrame(uniqueFile, title: "Delivery").height - 175) < 1)
+            let oldBatch = stack(in: cardFrame(uniqueFile, title: "Delivery")).selectedURLs!
+            precondition(oldBatch() == model.visibleStagingBuckets[group]!.map(\.url))
+            model.search = "Independent.txt"
+            settle(host)
+            precondition(oldBatch().isEmpty, "A stale menu or drag must not deliver newly hidden files")
+            let filtered = stack(in: cardFrame(uniqueFile, title: "Delivery"))
+            precondition(filtered.selectedURLs?() == [uniqueFile.standardizedFileURL])
+            filtered.onClick?([])
+            precondition(model.selectedIDs == [uniqueFile.standardizedFileURL])
+            precondition(model.fixedStagedURLs == fixedContents)
+        }
         verifyStackPositions()
         precondition(model.errorMessage == nil)
         print("PASS: legacy rows, safe drops, navigation, card views, masonry, inner scrolling, new groups, card dragging, resizing, edge splits and merges")

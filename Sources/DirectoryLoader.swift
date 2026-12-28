@@ -92,6 +92,43 @@ struct HubDirectorySnapshot: Sendable {
     var canonicalDirectoryPath: String?
     var order: HubDirectoryOrder? = nil
     var orderedEntries: [FileEntry]? = nil
+    var sourceHints: [URL: String]? = nil
+}
+
+/// Derive short, distinguishing parent names from paths alone. Bound the
+/// suffix search for deeply nested trees and only split colliding paths.
+enum HubSourceHints {
+    static func resolve<S: Sequence>(_ items: S) -> [URL: String] where S.Element == (String, URL) {
+        var first: [String: URL] = [:]
+        var collisions: [String: [URL]] = [:]
+        for (name, url) in items {
+            if let other = first[name] {
+                collisions[name, default: [other]].append(url)
+            } else { first[name] = url }
+        }
+        var hints: [URL: String] = [:]
+        for urls in collisions.values {
+            let parents = urls.map { $0.pathComponents.dropLast() }
+            var pending = Array(urls.indices)
+            for depth in 1...6 where !pending.isEmpty {
+                let labels = Dictionary(grouping: pending) { index in
+                    let suffix = parents[index].suffix(depth)
+                    if suffix.first == "/" { return "/" + suffix.dropFirst().joined(separator: "/") }
+                    return suffix.joined(separator: "/")
+                }
+                pending.removeAll(keepingCapacity: true)
+                for (label, indices) in labels {
+                    for index in indices {
+                        if indices.count == 1 { hints[urls[index]] = label }
+                        else if depth == 6 || depth >= parents[index].count {
+                            hints[urls[index]] = "/" + parents[index].dropFirst().joined(separator: "/")
+                        } else { pending.append(index) }
+                    }
+                }
+            }
+        }
+        return hints
+    }
 }
 enum HubDirectoryLoadError: LocalizedError {
     case timeout, busy
@@ -196,7 +233,10 @@ extension HubDirectoryLoading {
         var published = false
         func snapshot() throws -> HubDirectorySnapshot {
             let ordered = try request.order?.sorted(entries, canonicalPath: canonical) { try request.recordProgress() }
-            return HubDirectorySnapshot(entries: entries, canonicalDirectoryPath: canonical, order: request.order, orderedEntries: ordered)
+            let hints = request.directory == nil && request.metadataOnlyPaths == nil
+                ? HubSourceHints.resolve(entries.lazy.map { ($0.name, $0.url) }) : nil
+            return HubDirectorySnapshot(entries: entries, canonicalDirectoryPath: canonical, order: request.order,
+                                        orderedEntries: ordered, sourceHints: hints)
         }
         func append(_ url: URL, prefetched: Bool) throws {
             try request.checkCancellation()
@@ -351,6 +391,9 @@ extension HubDirectoryLoading {
         for count in [snapshot.entries.count, snapshot.orderedEntries?.count ?? 0] {
             let (storage, overflow) = count.multipliedReportingOverflow(by: MemoryLayout<FileEntry>.stride)
             bytes = add(bytes, overflow ? .max : storage)
+        }
+        if let hints = snapshot.sourceHints {
+            for label in hints.values { bytes = add(bytes, add(96, label.utf8.count)) }
         }
         bytes = add(bytes, snapshot.canonicalDirectoryPath?.utf8.count ?? 0)
         for entry in snapshot.entries {

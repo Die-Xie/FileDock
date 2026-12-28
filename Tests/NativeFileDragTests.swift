@@ -13,7 +13,15 @@ struct NativeFileDragTests {
         precondition(HubFileDragData.sourceOperations(for: .outsideApplication, canTrash: true).contains(.delete))
         precondition(!HubFileDragData.sourceOperations(for: .withinApplication, canTrash: true).contains(.delete))
         precondition(!HubFileDragData.sourceOperations(for: .outsideApplication, canTrash: false).contains(.delete))
+        for context in [NSDraggingContext.withinApplication, .outsideApplication] {
+            precondition(HubFileDragData.sourceOperations(for: context, canTrash: true, isFileStack: true) == .copy)
+            precondition(HubFileDragData.sourceOperations(for: context, canTrash: false).contains(.move))
+        }
         var trashed: [[URL]] = []
+        let stackCompletion = HubFileDragCompletion(urls: [first, second], copyOnly: true, onTrash: { trashed.append($0) })
+        precondition(!stackCompletion.canTrash)
+        stackCompletion.finish(operation: .delete)
+        precondition(trashed.isEmpty, "Even an unexpected delete callback must preserve all stack originals")
         for operation: NSDragOperation in [[], .copy, .move, .link, [.copy, .delete]] {
             let completion = HubFileDragCompletion(urls: [first, second], onTrash: { trashed.append($0) })
             completion.finish(operation: operation)
@@ -165,6 +173,27 @@ struct NativeFileDragTests {
         precondition(endedNotifications == 2)
 
         let sourceView = HubFileDragBridge.FileDragView()
+        sourceView.entryURL = first
+        sourceView.dragContext = references
+        precondition(!sourceView.dragPayload(for: [first]).copyOnly && !sourceView.dragPayload(for: [first, second]).copyOnly)
+        sourceView.isFileStack = true
+        let staging = sourceView.dragPayload(for: [first, second])
+        precondition(staging.copyOnly && staging.sourceTodoID == nil && staging.urls == [first, second])
+        precondition(HubFileDragData.shouldReorder(staging, in: references), "Reference ordering remains available")
+        precondition(sourceView.dragPayload(for: [first]).copyOnly, "A one-item group still represents a stack")
+        writeItems(validItems(id: staging.id))
+        HubFileDragState.begin(staging, source: sourceView)
+        HubFileDragState.bind(pasteboard: pasteboard, for: staging.id)
+        sourceView.isFileStack = false
+        precondition(HubFileDragState.localPayload(source: sourceView, pasteboard: pasteboard)?.copyOnly == true)
+        precondition(HubFileDragState.localPayload(for: ordinaryProviders)?.copyOnly == true)
+        HubFileDragState.end(staging.id)
+        sourceView.sourceTodoID = UUID()
+        precondition(!sourceView.dragPayload(for: [first]).copyOnly, "Individual task attachments retain ordinary file operations")
+        sourceView.isFileStack = true
+        precondition(sourceView.dragPayload(for: [first, second]).copyOnly)
+        sourceView.sourceTodoID = nil
+        sourceView.isFileStack = false
         precondition(!sourceView.mouseDownCanMoveWindow)
         precondition(sourceView.acceptsFirstResponder, "Clicking a file must be able to move focus out of search")
         precondition(sourceView.acceptsFirstMouse(for: nil))

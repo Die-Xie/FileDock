@@ -31,7 +31,7 @@ private struct FooterMoreFrameKey: PreferenceKey {
         precondition(model.entries.count == 22)
         for language in [HubLanguage.simplifiedChinese, .english] {
             model.settings.language = language.rawValue; HubLocalization.select(language)
-            for width in [CGFloat(568), 778, 1000] {
+            for width in [CGFloat(520), 568, 778, 1000] {
                 model.setColorLabelFilter(nil); model.setFileTypeFilter(nil); model.search = ""; model.selectedIDs = []
                 let state = HubPresentationState(); state.previewVisible = true
                 if width != 1000 { state.setSurfaceAnimating(true) }

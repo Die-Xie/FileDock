@@ -1,9 +1,14 @@
 import AppKit
 import SwiftUI
 
+@MainActor private final class TodoAttachmentApplication: NSApplication {
+    var injected: NSEvent?
+    override var currentEvent: NSEvent? { injected ?? super.currentEvent }
+}
+
 @main struct TodoAttachmentActionsTests {
     @MainActor static func main() async throws {
-        _ = NSApplication.shared
+        let app = TodoAttachmentApplication.shared as! TodoAttachmentApplication
         let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent("FileDock-AttachmentActions-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -23,7 +28,36 @@ import SwiftUI
         defer { window.contentView = nil; window.close() }
         settle(host)
         let row = descendants(host).compactMap { $0 as? HubWorkspaceDragBridge.WorkspaceDragView }.first { $0.domain == .todo && $0.workspaceID == id }!
-        row.onSelect?(); settle(host)
+        func collapsedStack() -> HubFileDragBridge.FileDragView? {
+            descendants(host).compactMap { $0 as? HubFileDragBridge.FileDragView }.first {
+                $0.isFileStack && $0.dragContext.workspaceID == HubShortcutItem.todo.dragID
+            }
+        }
+        guard let stack = collapsedStack() else { preconditionFailure("Missing collapsed attachment drag handle") }
+        let stackFrame = host.convert(stack.bounds, from: stack)
+        let rowFrame = host.convert(row.bounds, from: row)
+        precondition(stackFrame.width >= 28 && stackFrame.height >= 20 && stackFrame.minX > rowFrame.minX + 40)
+        precondition(stackFrame.maxX < rowFrame.maxX && rowFrame.contains(CGPoint(x: stackFrame.midX, y: stackFrame.midY)))
+        precondition(stack.selectedURLs?().map { $0.resolvingSymlinksInPath() } == [original, second])
+        func mouse(_ type: NSEvent.EventType) -> NSEvent {
+            let point = stack.convert(CGPoint(x: stack.bounds.midX, y: stack.bounds.midY), to: nil)
+            return NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
+        }
+        let down = mouse(.leftMouseDown)
+        app.injected = down
+        let hit = host.superview?.convert(down.locationInWindow, from: nil) ?? host.convert(down.locationInWindow, from: nil)
+        precondition(host.hitTest(hit) === stack, "The paperclip must win over the row reorder handle")
+        app.injected = nil
+        var lookups = 0
+        let resolver = stack.selectedURLs
+        stack.selectedURLs = { lookups += 1; return resolver?() ?? [] }
+        stack.mouseDown(with: down)
+        stack.mouseUp(with: mouse(.leftMouseUp))
+        precondition(lookups == 0, "Clicking the summary never resolves an entire batch")
+        settle(host)
+        precondition(collapsedStack() == nil, "The expanded editor owns individual attachment drags")
         try await wait { descendants(host).compactMap { $0 as? HubFileDragBridge.FileDragView }.contains { $0.entryURL.resolvingSymlinksInPath() == original } }
         let fileViews = descendants(host).compactMap { $0 as? HubFileDragBridge.FileDragView }
         let file = fileViews.first { $0.entryURL.resolvingSymlinksInPath() == original }!
@@ -57,6 +91,24 @@ import SwiftUI
         precondition(history.perform(redo: false)); try await wait { !model.historyBusy }
         precondition(FileEntry(url: renamed).labelNumber == 0 && FileEntry(url: second).labelNumber == 0)
         precondition(store.task(id)?.attachments.count == 2)
+        let title = descendants(host).compactMap { $0 as? HubWorkspaceDragBridge.WorkspaceDragView }.first { $0.domain == .todo && $0.workspaceID == id }!
+        title.onSelect?(); settle(host)
+        guard let resolve = collapsedStack()?.selectedURLs else { preconditionFailure("Missing re-collapsed attachment handle") }
+        try Data("different file".utf8).write(to: original)
+        precondition(resolve().map { $0.resolvingSymlinksInPath() } == [renamed, second], "Reused old paths cannot replace a bookmarked file")
+        let saved = HubTodoStore(url: root.appendingPathComponent("tasks.json"))
+        let links = try await HubSearchIndex.linkedTodos(saved.tasks, files: [renamed, second])
+        let matches = try await links.search("")
+        precondition(matches.hits.map(\.id) == [.todo(id)] && matches.hits.first?.detail.contains("renamed.txt") == true)
+        let unrelated = try await HubSearchIndex.linkedTodos(saved.tasks, files: [original])
+        let none = try await unrelated.search("")
+        precondition(none.hits.isEmpty, "An unrelated file with a reused name is not linked")
+        try FileManager.default.removeItem(at: second)
+        precondition(resolve().isEmpty, "An unavailable attachment cancels the entire batch")
+        precondition(store.attach([original], to: id, replacing: store.task(id)?.attachments.last?.id))
+        try await wait { !store.attaching }
+        precondition(resolve().isEmpty, "A press cannot follow a replacement that reused the same attachment ID")
+        print("PASS: collapsed attachment stack, click expansion, task reorder handle, renamed, missing and relinked files")
         print("PASS: attachment Enter rename, bookmark continuity, global undo/redo, scoped select-all and batch Finder labels with undo")
     }
     @MainActor static func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }

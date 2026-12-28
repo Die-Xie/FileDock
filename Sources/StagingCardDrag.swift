@@ -238,6 +238,7 @@ struct HubStagingPlacement {
 /// measured frames as the native file router, without publishing scroll ticks.
 @MainActor final class HubStagingSurface: ObservableObject {
     let dissolve = HubStagingDissolve()
+    var dragPanes: [HubFileDropRegion: HubStagingScrollProbe.Anchor] = [:]
     @Published var resizingSlots: [HubStagingSlot]?
     @Published var preview: HubStagingColumns?
     @Published var edgePreview: HubStagingPlacement.EdgeInsertion?
@@ -296,16 +297,21 @@ struct HubStagingCardDragBridge: NSViewRepresentable {
     @Environment(\.hubInterfaceMotion) private var motion
     let grid: HubStagingGridFrames?
     let toolbarHeight: CGFloat
+    let toggle: (UUID?) -> Void
 
     func makeNSView(context: Context) -> HandleView { HandleView() }
     func updateNSView(_ view: HandleView, context: Context) {
         view.motion = motion
         view.grid = grid
+        view.toggle = toggle
         view.configure(model: model, placement: placement, filtered: filtered, surface: surface, toolbarHeight: toolbarHeight)
         surface.handle = view
     }
 
-    static func dismantleNSView(_ view: HandleView, coordinator: ()) { view.cancel() }
+    static func dismantleNSView(_ view: HandleView, coordinator: ()) {
+        view.cancel()
+        view.toggle = nil
+    }
 
     /// Track a local press, not a file dragging session. The same top-level
     /// view survives reflow, scrolling and the SwiftUI file-row virtualization.
@@ -313,6 +319,7 @@ struct HubStagingCardDragBridge: NSViewRepresentable {
         static weak var active: HandleView?
         fileprivate var motion = HubInterfaceMotion(enabled: false)
         fileprivate var grid: HubStagingGridFrames?
+        fileprivate var toggle: ((UUID?) -> Void)?
         private var sourceGrid: HubStagingGridSnapshot?
         private weak var animatedScroll: NSScrollView?
         private var transitionLayer: CALayer?
@@ -327,6 +334,7 @@ struct HubStagingCardDragBridge: NSViewRepresentable {
             var slot: HubStagingSlot
             var start: CGPoint
             var title: String
+            let workspace: UUID?
         }
         private var press: Press?
         private var pointer: CGPoint?
@@ -344,7 +352,8 @@ struct HubStagingCardDragBridge: NSViewRepresentable {
         func configure(model: HubModel, placement: HubStagingPlacement, filtered: Bool,
                        surface: HubStagingSurface, toolbarHeight: CGFloat) {
             if self.model !== model || placement.slots != self.placement.slots ||
-                placement.viewport.size != self.placement.viewport.size || model.stagingTransferInProgress || filtered {
+                placement.viewport.size != self.placement.viewport.size || model.stagingTransferInProgress ||
+                filtered != self.filtered || (press != nil && press?.workspace != model.selectedWorkspaceID) {
                 cancel()
             }
             if !motion.enabled || filtered || placement.viewport.size != self.placement.viewport.size ||
@@ -366,22 +375,27 @@ struct HubStagingCardDragBridge: NSViewRepresentable {
         }
 
         private func handle(_ frame: CGRect) -> CGRect {
-            CGRect(x: frame.minX, y: frame.minY, width: max(0, frame.width - 70), height: 38).intersection(bounds)
+            // Leave the stack icon and trailing controls to their native responders.
+            let leading = HubStagingHeaderMetrics.stackWidth
+            return CGRect(x: frame.minX + leading, y: frame.minY, width: max(0, frame.width - leading - HubStagingHeaderMetrics.controlsWidth),
+                          height: HubStagingHeaderMetrics.height).intersection(bounds)
         }
         private func source(at point: CGPoint) -> HubStagingSlot? {
-            guard !filtered, model?.stagingCardsActive == true, model?.stagingTransferInProgress == false,
-                  placement.cards.count > 1 || placement.tracks.count > 1, bounds.contains(point), window?.attachedSheet == nil,
+            guard model?.stagingCardsActive == true, model?.stagingTransferInProgress == false,
+                  bounds.contains(point), window?.attachedSheet == nil,
                   NSApp.modalWindow == nil, !HubFileDragState.isDragging, !HubWorkspaceDragState.isDragging else { return nil }
             return placement.slots.first { slot in
                 placement.cards[slot.id].map { handle($0).contains(point) } == true
             }
         }
 
+        private var canReorder: Bool { !filtered && (placement.cards.count > 1 || placement.tracks.count > 1) }
+
         override func resetCursorRects() {
-            guard !filtered, placement.cards.count > 1 || placement.tracks.count > 1 else { return }
+            let cursor: NSCursor = canReorder ? .openHand : .pointingHand
             for frame in placement.cards.values where frame.intersects(bounds) {
                 let rect = handle(frame)
-                if !rect.isEmpty { addCursorRect(rect, cursor: .openHand) }
+                if !rect.isEmpty { addCursorRect(rect, cursor: cursor) }
             }
         }
 
@@ -396,12 +410,8 @@ struct HubStagingCardDragBridge: NSViewRepresentable {
                   let slot = source(at: point), let model else { return }
             Self.active?.cancel()
             stopTransition()
-            if motion.enabled {
-                scroll = boardScrollView(in: window?.contentView)
-                if let scroll { sourceGrid = captureBoard(scroll) }
-            }
             let name = model.stagingGroups.first { $0.id == slot.id }?.name ?? L("未分组")
-            press = Press(slot: slot, start: point, title: name)
+            press = Press(slot: slot, start: point, title: name, workspace: model.selectedWorkspaceID)
             Self.active = self
         }
 
@@ -409,7 +419,16 @@ struct HubStagingCardDragBridge: NSViewRepresentable {
             guard let press else { return }
             let point = convert(event.locationInWindow, from: nil)
             guard pointer != nil || hypot(point.x - press.start.x, point.y - press.start.y) >= 4 else { return }
-            if pointer == nil { NSCursor.closedHand.push() }
+            if pointer == nil {
+                // Once the pointer has crossed the drag threshold a release
+                // cannot be a click, even if it returns to the same header.
+                guard canReorder else { cancel(); return }
+                NSCursor.closedHand.push()
+                if motion.enabled {
+                    scroll = boardScrollView(in: window?.contentView)
+                    if let scroll { sourceGrid = captureBoard(scroll) }
+                }
+            }
             update(at: point)
             updateEdgeScroll()
         }
@@ -464,10 +483,19 @@ struct HubStagingCardDragBridge: NSViewRepresentable {
 
         override func mouseUp(with event: NSEvent) {
             defer { cancel() }
-            guard pointer != nil, let press, let model, model.stagingCardsActive, !model.stagingTransferInProgress,
+            guard let press, let model, model.stagingCardsActive, !model.stagingTransferInProgress,
+                  press.workspace == model.selectedWorkspaceID,
                   window === event.window, window?.attachedSheet == nil, NSApp.modalWindow == nil,
                   model.stagingSlots == placement.slots, model.stagingColumns == placement.preference else { return }
             let point = convert(event.locationInWindow, from: nil)
+            if pointer == nil {
+                guard hypot(point.x - press.start.x, point.y - press.start.y) < 4,
+                      source(at: point) == press.slot else { return }
+                cancel()
+                toggle?(press.slot.id)
+                return
+            }
+            guard canReorder else { return }
             if let id = press.slot.id, surface?.dissolve.state == .targeted, dissolveContains(point) {
                 cancel()
                 model.removeStagingGroup(id)

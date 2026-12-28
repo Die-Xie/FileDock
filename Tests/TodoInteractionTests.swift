@@ -105,6 +105,44 @@ import SwiftUI
         precondition(nativeStore.orderedTasks.map(\.id) == ids)
         HubWorkspaceDragState.end(lastPayload.id, source: source)
         precondition(receiver.insertion == nil)
+        settle(host)
+        let scheduled = ids.last!
+        let timed = HubTodoDeadline(Date(), timed: true)
+        precondition(nativeStore.setDeadline(scheduled, timed, reminderLead: 10))
+        nativeStore.period = .today
+        settle(host)
+        let row = descendants(host).compactMap { $0 as? HubWorkspaceDragBridge.WorkspaceDragView }.first { $0.workspaceID == scheduled }!
+        let datePayload = HubWorkspaceDragPayload(id: UUID(), workspaceID: scheduled, domain: .todo)
+        dragBoard.clearContents()
+        dragBoard.writeObjects([HubWorkspaceDragData.pasteboardItem(for: datePayload)])
+        HubWorkspaceDragState.begin(datePayload, source: row)
+        HubWorkspaceDragState.bind(pasteboard: dragBoard, source: row, for: datePayload.id)
+        settle(host)
+        let dateInfo = TodoReorderInfo(board: dragBoard, source: row)
+        dateInfo.draggingDestinationWindow = window
+        let targets = descendants(host).compactMap { $0 as? HubTodoDateDrop.DateView }
+        precondition(targets.count == 3)
+        let tomorrow = targets.first { $0.destination?.period == .upcoming }!
+        let datePoint = tomorrow.convert(CGPoint(x: tomorrow.bounds.midX, y: tomorrow.bounds.midY), to: nil)
+        dateInfo.draggingLocation = datePoint
+        let hit = host.superview?.convert(datePoint, from: nil) ?? host.convert(datePoint, from: nil)
+        precondition(host.hitTest(hit) === tomorrow, "The date control should accept a dragged task")
+        precondition(tomorrow.draggingEntered(dateInfo) == .move)
+        tomorrow.draggingExited(dateInfo)
+        precondition(nativeStore.task(scheduled)?.deadline == timed, "Hover alone never reschedules")
+        precondition(tomorrow.prepareForDragOperation(dateInfo) && tomorrow.performDragOperation(dateInfo))
+        HubWorkspaceDragState.end(datePayload.id, source: row)
+        settle(host)
+        var expected = HubTodoPeriod.upcoming.defaultDeadline(now: Date())
+        expected?.minuteOfDay = timed.minuteOfDay
+        precondition(nativeStore.task(scheduled)?.deadline == expected && nativeStore.task(scheduled)?.reminderLead == 10)
+        precondition(nativeStore.period == .upcoming && !descendants(host).contains { $0 is HubTodoDateDrop.DateView })
+        precondition(HubTodoPeriod.all.reschedule(scheduled, in: nativeStore, now: Date()))
+        precondition(nativeStore.task(scheduled)?.deadline == nil && nativeStore.task(scheduled)?.reminderLead == nil)
+        precondition(nativeStore.period == .all)
+        precondition(nativeStore.undoLastChange() && nativeStore.task(scheduled)?.deadline == expected)
+        precondition(nativeStore.undoLastChange() && nativeStore.task(scheduled)?.deadline == timed)
+        print("PASS: native date drag, cancelled hover, reminder retention, visibility and undo")
         print("PASS: native task-title hit routing, vertical first/last-position insertion guides, authenticated drop and cleanup")
     }
     @MainActor static func wait(_ ready: () -> Bool) async throws {

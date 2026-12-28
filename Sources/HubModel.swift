@@ -293,6 +293,11 @@ struct Workspace: Identifiable, Codable, Equatable {
     // The original fixed shelf keeps its existing settings UUID.
     var stagingTab: Bool? = nil
     var isStagingTab: Bool { stagingTab == true }
+    // Absent on legacy tabs, which keep their original transfer semantics.
+    var projectArchived: Bool? = nil
+    var retainAfterTransfer: Bool? = nil
+    var isArchived: Bool { isStagingTab && projectArchived == true }
+    var retainsStagedFiles: Bool { isStagingTab && retainAfterTransfer == true }
     // Membership never grants access
     // to a file: referencePaths remains the sole source of staged files.
     var stagingGroups: [HubStagingGroup]? = nil
@@ -769,7 +774,7 @@ private enum HubFileModelUndoChange {
     } }
     @Published private(set) var contentRevision: UInt64 = 0
     @Published private(set) var filterRevision: UInt64 = 0
-    @Published var entries: [FileEntry] = [] { didSet { invalidateEntryOrder(); cachedSelectedURLs = nil; cachedFolderDropKinds = nil; cachedAvailableFileTypes = nil } }
+    @Published var entries: [FileEntry] = [] { didSet { invalidateEntryOrder(); cachedSelectedURLs = nil; cachedFolderDropKinds = nil; cachedAvailableFileTypes = nil; cachedSourceHints = nil } }
     @Published var selectedIDs = Set<URL>() { didSet { if selectedIDs != oldValue { cachedSelectedURLs = nil; cachedCardSelections = [:]; selectionGeneration &+= 1 } } }
     @Published var search = "" { didSet { if search != oldValue { selectedIDs = [] } } }
     // A browsing filter, never a modification to Finder labels or saved order.
@@ -932,6 +937,7 @@ private enum HubFileModelUndoChange {
         return DirectorySnapshotKey(workspaceID: context.workspaceID, directory: context.directory, references: context.references, hidden: context.showHiddenFiles)
     }
     private var canonicalDirectoryPath: String? { didSet { if oldValue != canonicalDirectoryPath { invalidateEntryOrder() } } }
+    private var cachedSourceHints: [URL: String]?
     private var cachedStagedURLs: [UUID: [URL]] = [:]
     private var cachedStagingMembership: [String: UUID]?
     private var cachedSelectedURLs: [URL]?
@@ -1117,11 +1123,12 @@ private enum HubFileModelUndoChange {
     var todoStorageURL: URL {
         configurationURL.deletingPathExtension().appendingPathExtension("todos.json")
     }
-    private var availableWorkspaces: [Workspace] {
+    var availableWorkspaces: [Workspace] {
         let stagingID = stagingWorkspace?.id
         let recentID = fixedRecentWorkspace?.id
         let favoriteID = favoriteWorkspace?.id
         return workspaces.filter {
+            !$0.isArchived &&
             (settings.resolvedStagingEnabled || $0.id != stagingID) &&
             (settings.resolvedFavoriteShortcutEnabled || $0.id != favoriteID) &&
             ($0.mode != .recents || $0.id == recentID)
@@ -1130,8 +1137,9 @@ private enum HubFileModelUndoChange {
     var tabWorkspaces: [Workspace] {
         let favoriteID = favoriteWorkspace?.id
         let stagingID = stagingWorkspace?.id
-        return workspaces.filter { $0.id != favoriteID && $0.mode != .recents && $0.id != stagingID }
+        return workspaces.filter { !$0.isArchived && $0.id != favoriteID && $0.mode != .recents && $0.id != stagingID }
     }
+    var archivedProjects: [Workspace] { workspaces.filter(\.isArchived) }
     var visibleShortcutItems: [HubShortcutItem] {
         settings.resolvedShortcutOrder.filter { item in
             switch item {
@@ -1217,13 +1225,38 @@ private enum HubFileModelUndoChange {
         })
         return components
     }
+    var stagingFiltered: Bool { !search.isEmpty || colorLabelFilter != nil || fileTypeFilter != nil }
+
+    // Resolve only when an action fires. Never expand an empty match or a
+    // stale selection to the entire board, even during a directory refresh.
+    var stagingActionURLs: [URL] {
+        guard isStagingRoot else { return [] }
+        if !selectedIDs.isEmpty {
+            return stagingFiltered ? visibleEntries.compactMap { selectedIDs.contains($0.url) ? $0.url : nil } : selectedURLs
+        }
+        return stagingFiltered ? visibleEntries.map(\.url) : stagedURLs
+    }
+
+    var shortcutShareURLs: [URL] { isStagingRoot ? stagingActionURLs : selectedURLs }
+
+    func sourceHint(for entry: FileEntry) -> String? {
+        guard isReferenceRoot else { return nil }
+        // Normal snapshots already carry the worker's result. Only injected
+        // snapshots and direct entry replacements need a one-off fallback.
+        if cachedSourceHints == nil { cachedSourceHints = HubSourceHints.resolve(entries.lazy.map { ($0.name, $0.url) }) }
+        return cachedSourceHints?[entry.url]
+    }
+
     var visibleEntries: [FileEntry] {
         if let cached = cachedVisibleEntries, cached.search == search, cached.label == colorLabelFilter, cached.type == fileTypeFilter { return cached.entries }
         let ordered = orderedEntries
-        let filtered = search.isEmpty && colorLabelFilter == nil && fileTypeFilter == nil ? ordered : ordered.filter {
+        let matchingGroups: Set<UUID> = stagingCardsActive && !search.isEmpty
+            ? Set(stagingGroups.compactMap { $0.name.localizedStandardContains(search) ? $0.id : nil }) : []
+        let filtered = !stagingFiltered ? ordered : ordered.filter {
             (colorLabelFilter == nil || $0.labelNumber == colorLabelFilter?.rawValue) &&
                 (fileTypeFilter == nil || HubFileType.key(for: $0) == fileTypeFilter) &&
-                (search.isEmpty || $0.name.localizedStandardContains(search))
+                (search.isEmpty || $0.name.localizedStandardContains(search) ||
+                    (!matchingGroups.isEmpty && stagingGroupID(for: $0.url).map(matchingGroups.contains) == true))
         }
         let result: [FileEntry]
         var stagingBuckets: [UUID?: [FileEntry]]?
@@ -1640,7 +1673,7 @@ private enum HubFileModelUndoChange {
     func setWorkspaceIconOnly(id: UUID, enabled: Bool) {
         let historyBefore = beginWorkspaceHistory()
         defer { endWorkspaceHistory(historyBefore) }
-        guard let index = workspaces.firstIndex(where: { $0.id == id }) else { return }
+        guard let index = workspaces.firstIndex(where: { $0.id == id && !$0.isArchived }) else { return }
         workspaces[index].iconOnly = enabled
     }
 
@@ -1650,11 +1683,60 @@ private enum HubFileModelUndoChange {
         guard !title.isEmpty, canAddWorkspace(), !dropUndoInProgress else { return nil }
         let history = beginWorkspaceHistory()
         defer { endWorkspaceHistory(history) }
-        let tab = Workspace(name: title, symbol: symbol, customIconPath: icon, mode: .references, stagingTab: true)
+        let tab = Workspace(name: title, symbol: symbol, customIconPath: icon, mode: .references,
+                            stagingTab: true, retainAfterTransfer: true)
         if let icon { remember(URL(fileURLWithPath: icon)) }
         workspaces.append(tab)
         selectWorkspace(tab.id)
         return tab
+    }
+
+    func canConvertCollectionToProject(_ workspace: Workspace) -> Bool {
+        workspace.mode == .references && workspace.rootPath == nil && !workspace.isStagingTab &&
+            workspace.id != favoriteWorkspace?.id && workspace.id != stagingWorkspace?.id
+    }
+
+    @discardableResult
+    func convertCollectionToProject(_ id: UUID) -> Bool {
+        guard !historyBusy, let index = workspaces.firstIndex(where: { $0.id == id }),
+              canConvertCollectionToProject(workspaces[index]) else { return false }
+        let history = beginWorkspaceHistory()
+        defer { endWorkspaceHistory(history) }
+        var project = workspaces[index]
+        project.stagingTab = true
+        project.retainAfterTransfer = true
+        workspaces[index] = project
+        selectWorkspace(id)
+        return true
+    }
+
+    @discardableResult
+    func setProjectRetainsFiles(_ id: UUID, enabled: Bool) -> Bool {
+        guard !historyBusy, let index = workspaces.firstIndex(where: { $0.id == id && $0.isStagingTab }),
+              !workspaces[index].isArchived, workspaces[index].retainsStagedFiles != enabled else { return false }
+        let history = beginWorkspaceHistory()
+        defer { endWorkspaceHistory(history) }
+        workspaces[index].retainAfterTransfer = enabled
+        return true
+    }
+
+    @discardableResult
+    func setProjectArchived(_ id: UUID, archived: Bool) -> Bool {
+        guard !historyBusy, let index = workspaces.firstIndex(where: { $0.id == id && $0.isStagingTab }),
+              workspaces[index].isArchived != archived else { return false }
+        let history = beginWorkspaceHistory()
+        defer { endWorkspaceHistory(history) }
+        // Keep the original position, groups and references in the same record.
+        let tabIndex = tabWorkspaces.firstIndex(where: { $0.id == id })
+        workspaces[index].projectArchived = archived ? true : nil
+        if !archived {
+            selectWorkspace(id)
+        } else if selectedWorkspaceID == id {
+            let tabs = tabWorkspaces
+            if let tabIndex, !tabs.isEmpty { selectWorkspace(tabs[min(tabIndex, tabs.count - 1)].id) }
+            else { selectFallbackWorkspace() }
+        }
+        return true
     }
 
     /// The shelf is created lazily, without changing the user's current location.
@@ -1824,7 +1906,7 @@ private enum HubFileModelUndoChange {
     // A promised file may finish after switching tabs. Append to the
     // original board using its latest layout, never the new tab's geometry.
     func createDroppedCard(_ urls: [URL], on id: UUID) -> Bool {
-        guard !urls.isEmpty, let board = shelf(withID: id) else { return false }
+        guard !urls.isEmpty, let board = shelf(withID: id), !board.isArchived else { return false }
         let groups = board.stagingGroups ?? []
         guard let name = nextGroupName(in: groups) else { return false }
         let group = HubStagingGroup(name: name, paletteIndex: groups.count)
@@ -1861,6 +1943,7 @@ private enum HubFileModelUndoChange {
         defer { endPersistenceTransaction() }
         let destination = shelfID.flatMap { shelf(withID: $0) }
         guard shelfID == nil || destination != nil,
+              destination?.isArchived != true,
               destination?.isStagingTab == true || settings.resolvedStagingEnabled,
               !stagingTransferInProgress, !dropUndoInProgress else { return false }
         let files = urls.filter(\.isFileURL).map(\.standardizedFileURL)
@@ -1914,12 +1997,15 @@ private enum HubFileModelUndoChange {
         return true
     }
 
-    func removeStagedFiles(_ urls: [URL]) {
-        guard !stagingTransferInProgress, !dropUndoInProgress else { return }
-        removeStagedPaths(Set(urls.filter(\.isFileURL).map { $0.standardizedFileURL.path }), shelfID: currentShelf?.id)
+    func removeStagedFiles(_ urls: [URL], from boardID: UUID? = nil) {
+        guard !urls.isEmpty, !stagingTransferInProgress, !dropUndoInProgress,
+              let id = boardID ?? currentShelf?.id, let board = shelf(withID: id), !board.isArchived else { return }
+        removeStagedPaths(Set(urls.filter(\.isFileURL).map { $0.standardizedFileURL.path }), shelfID: id)
     }
 
-    func clearStagedFiles() { removeStagedFiles(stagedURLs) }
+    func clearStagedFiles() {
+        removeStagedFiles(isStagingRoot && stagingFiltered ? stagingActionURLs : stagedURLs)
+    }
 
     func clearFixedShelf() {
         guard !stagingTransferInProgress, !dropUndoInProgress else { return }
@@ -1939,12 +2025,12 @@ private enum HubFileModelUndoChange {
         if selectedWorkspaceID == id && isStagingRoot { refresh() }
     }
 
-    /// Completed items leave the shelf; failed items remain available for retry.
+    /// Completed items leave transient trays only. Failed items remain available for retry.
     /// FileManager refuses collisions; unique destinations preserve pre-existing content.
     @discardableResult
     func transferStagedFiles(_ urls: [URL], to directory: URL, copy: Bool, from boardID: UUID? = nil) async throws -> [URL] {
         guard let shelfID = boardID ?? currentShelf?.id, let sourceShelf = shelf(withID: shelfID),
-              !stagingTransferInProgress, !dropUndoInProgress else { return [] }
+              !sourceShelf.isArchived, !stagingTransferInProgress, !dropUndoInProgress else { return [] }
         let stagedPaths = Set(stagedFiles(in: sourceShelf).map(\.path))
         let requested = urls.filter(\.isFileURL).map(\.standardizedFileURL).filter { stagedPaths.contains($0.path) }
         guard !requested.isEmpty else { return [] }
@@ -1986,22 +2072,25 @@ private enum HubFileModelUndoChange {
         let undo = fileModelUndoSnapshot()
         var completedPaths = Set<String>()
         for item in result.0 {
-            let matches: (String) -> Bool = { $0 == item.source.path || (item.directory && $0.hasPrefix(item.source.path + "/")) }
-            completedPaths.formUnion(stagedPaths.filter(matches))
             if !copy && item.source != item.destination {
                 relocateReferences(from: item.source, to: item.destination, includingChildren: item.directory)
             }
-        }
-        if shelf(withID: shelfID) != nil {
-            // Moved references now point at their new locations.
-            for item in result.0 where !copy {
-                completedPaths.insert(item.destination.path)
-                if item.directory {
-                    for path in stagedPaths where path.hasPrefix(item.source.path + "/") {
+            // Projects keep their original references on copy and follow moves.
+            // Transient trays also clear descendants covered by a folder transfer.
+            guard !sourceShelf.retainsStagedFiles else { continue }
+            completedPaths.insert(item.source.path)
+            if !copy { completedPaths.insert(item.destination.path) }
+            if item.directory {
+                let prefix = item.source.path + "/"
+                for path in stagedPaths where path.hasPrefix(prefix) {
+                    completedPaths.insert(path)
+                    if !copy {
                         completedPaths.insert(item.destination.path + String(path.dropFirst(item.source.path.count)))
                     }
                 }
             }
+        }
+        if !completedPaths.isEmpty, shelf(withID: shelfID) != nil {
             removeStagedPaths(completedPaths, shelfID: shelfID, recordUndo: false)
         }
         rememberFileOperationUndo(from: undo, records: result.2)
@@ -2055,16 +2144,18 @@ private enum HubFileModelUndoChange {
     }
 
     func chooseStagingTransfer(copy: Bool, urls: [URL]? = nil, fixed: Bool = false) {
-        guard let id = (fixed ? stagingWorkspace : currentShelf)?.id, !stagingTransferInProgress else { return }
-        let files = urls ?? (isStagingRoot && !selectedURLs.isEmpty ? selectedURLs : stagedURLs)
+        guard let board = fixed ? stagingWorkspace : currentShelf, !board.isArchived, !stagingTransferInProgress else { return }
+        let files = urls ?? (fixed ? fixedStagedURLs : stagingActionURLs)
         guard !files.isEmpty else { return }
         let panel = NSOpenPanel()
         panel.title = copy ? L("复制暂存文件到…") : L("移动暂存文件到…")
         panel.prompt = copy ? L("复制到这里") : L("移动到这里")
-        panel.message = L("成功转移的项目会从暂存区移除。同名文件会自动改名，保留目标文件。")
+        panel.message = board.retainsStagedFiles
+            ? L("成功转移后，项目会保留文件引用。移动时引用会指向新位置。同名文件会自动改名，保留目标文件。")
+            : L("成功转移的项目会从暂存区移除。同名文件会自动改名，保留目标文件。")
         panel.canChooseFiles = false; panel.canChooseDirectories = true; panel.allowsMultipleSelection = false
         guard HubWindowPresentation.runModal(panel) == .OK, let directory = panel.url else { return }
-        transferStagingFilesToFolder(files, directory: directory, copy: copy, from: id)
+        transferStagingFilesToFolder(files, directory: directory, copy: copy, from: board.id)
     }
 
     func transferStagingToCurrentFolder(copy: Bool) {
@@ -2090,7 +2181,9 @@ private enum HubFileModelUndoChange {
         defer { endWorkspaceHistory(historyBefore) }
         beginPersistenceTransaction()
         defer { endPersistenceTransaction() }
-        guard let index = workspaces.firstIndex(where: { $0.id == workspace.id }) else { return }
+        // Reject a stale editor after archiving or undoing a conversion.
+        guard let index = workspaces.firstIndex(where: { $0.id == workspace.id && !$0.isArchived }),
+              workspaces[index].isStagingTab == workspace.isStagingTab else { return }
         var updated = workspace
         if workspaces[index].isStagingTab {
             // A sheet may have stayed open while a drop finished.
@@ -2131,7 +2224,7 @@ private enum HubFileModelUndoChange {
         beginPersistenceTransaction()
         defer { endPersistenceTransaction() }
         if id == stagingWorkspace?.id { setStagingEnabled(false); return }
-        guard let index = workspaces.firstIndex(where: { $0.id == id }) else { return }
+        guard let index = workspaces.firstIndex(where: { $0.id == id && !$0.isArchived }) else { return }
         let wasSelected = selectedWorkspaceID == id
         if fixedRecentWorkspace?.id == id { settings.recentShortcutEnabled = false }
         workspaces.remove(at: index)
@@ -2157,8 +2250,8 @@ private enum HubFileModelUndoChange {
         let historyBefore = beginWorkspaceHistory()
         defer { endWorkspaceHistory(historyBefore) }
         guard sourceID != targetID,
-              let source = workspaces.firstIndex(where: { $0.id == sourceID }),
-              workspaces.contains(where: { $0.id == targetID }) else { return }
+              let source = workspaces.firstIndex(where: { $0.id == sourceID && !$0.isArchived }),
+              workspaces.contains(where: { $0.id == targetID && !$0.isArchived }) else { return }
         var reordered = workspaces
         let workspace = reordered.remove(at: source)
         guard let target = reordered.firstIndex(where: { $0.id == targetID }) else { return }
@@ -2438,10 +2531,9 @@ private enum HubFileModelUndoChange {
         let recentRecords: [HubRecentFile]
     }
 
-    /// A drop may finish after spring navigation or another user selection.
-    /// Apply feedback once, to a successful loaded snapshot, only while the
-    /// browsing context and user's choice still match the moment of release.
-    private struct DropSelectionContext: Equatable {
+    /// Drops, search results and deferred menu actions can finish after navigation.
+    /// A captured context expires when navigation, selection or filters change.
+    struct SelectionContext: Equatable {
         let workspaceID: UUID?
         let directory: URL?
         let navigation: UInt
@@ -2451,13 +2543,13 @@ private enum HubFileModelUndoChange {
         let type: String?
     }
     private struct DropSelectionRequest {
-        var context: DropSelectionContext
+        var context: SelectionContext
         let urls: [URL]
         let destinationFolder: URL?
         let appliedLabel: HubFinderLabel?
     }
-    private var dropSelectionContext: DropSelectionContext {
-        DropSelectionContext(workspaceID: selectedWorkspaceID, directory: currentURL,
+    var selectionContext: SelectionContext {
+        SelectionContext(workspaceID: selectedWorkspaceID, directory: currentURL,
             navigation: navigationGeneration, selectionGeneration: selectionGeneration, search: search,
             color: colorLabelFilter, type: fileTypeFilter)
     }
@@ -2470,7 +2562,7 @@ private enum HubFileModelUndoChange {
             $0.canNavigate && $0.url.standardizedFileURL.path == targetPath
         }?.url
         guard sameDirectory || folder != nil else { return nil }
-        return DropSelectionRequest(context: dropSelectionContext, urls: urls,
+        return DropSelectionRequest(context: selectionContext, urls: urls,
             destinationFolder: folder, appliedLabel: appliedLabel)
     }
     private func selectDroppedResults(_ request: DropSelectionRequest, in snapshot: [FileEntry]) {
@@ -2555,7 +2647,7 @@ private enum HubFileModelUndoChange {
             model.canonicalDirectoryPath = snapshot.canonicalDirectoryPath
             model.displayedDirectoryContext = model.refreshContext
             model.publishEntries(snapshot.entries, complete: complete)
-            model.reusePreparedOrder(snapshot)
+            model.reusePreparedMetadata(snapshot)
             model.announceFirstContent(snapshot.entries, complete: complete)
         }
         directoryLoader.load(id: id, request: orderedRequest, progress: { [weak self] snapshot in
@@ -2569,7 +2661,7 @@ private enum HubFileModelUndoChange {
             self.nextPeriodicRefresh = ProcessInfo.processInfo.systemUptime + min(30, max(2, elapsed * 3))
             switch result {
             case .success(let snapshot):
-                let selectDrop = selectingDrop.map { $0.context == self.dropSelectionContext } ?? false
+                let selectDrop = selectingDrop.map { $0.context == self.selectionContext } ?? false
                 apply(self, snapshot: snapshot, complete: true)
                 if selectDrop, let selectingDrop { self.selectDroppedResults(selectingDrop, in: snapshot.entries) }
                 if let key = self.snapshotKey(self.refreshContext) { self.directorySnapshots.insert(snapshot, for: key) }
@@ -2625,7 +2717,7 @@ private enum HubFileModelUndoChange {
     private func refresh(reportErrors: Bool = false, selectingDrop: DropSelectionRequest?) {
         guard !isTodoWorkspace else { return }
         guard selectedWorkspace != nil else { clearWorkspaceSelection(); return }
-        var selection = selectingDrop.flatMap { $0.context == dropSelectionContext ? $0 : nil }
+        var selection = selectingDrop.flatMap { $0.context == selectionContext ? $0 : nil }
         invalidateBackgroundRefresh()
         retryDirectoryNavigation = nil
         if isRecentsRoot {
@@ -2642,7 +2734,7 @@ private enum HubFileModelUndoChange {
                 canonicalDirectoryPath = cached.canonicalDirectoryPath
                 displayedDirectoryContext = context
                 publishEntries(cached.entries)
-                reusePreparedOrder(cached)
+                reusePreparedMetadata(cached)
                 announceFirstContent(cached.entries, complete: true)
             } else {
                 entries = []; canonicalDirectoryPath = nil; displayedDirectoryContext = nil
@@ -2650,16 +2742,17 @@ private enum HubFileModelUndoChange {
         }
         // Replacing a virtual collection can clear its old selection above.
         // Capture that internal reset without mistaking it for new user input.
-        if selection != nil { selection?.context = dropSelectionContext }
+        if selection != nil { selection?.context = selectionContext }
         beginDirectoryLoad(currentDirectoryRequest, context: context, reportErrors: reportErrors, selectingDrop: selection)
     }
 
     private func refreshAfterDrop(_ request: DropSelectionRequest?) {
-        if let request, request.context == dropSelectionContext { refresh(selectingDrop: request) }
+        if let request, request.context == selectionContext { refresh(selectingDrop: request) }
         else { refreshInBackground() }
     }
 
-    private func reusePreparedOrder(_ snapshot: HubDirectorySnapshot) {
+    private func reusePreparedMetadata(_ snapshot: HubDirectorySnapshot) {
+        if let hints = snapshot.sourceHints { cachedSourceHints = hints }
         guard let order = snapshot.order, order == entryOrder(directory: currentURL),
               let ordered = snapshot.orderedEntries else { return }
         cachedOrderedEntries = ordered
@@ -3315,7 +3408,7 @@ private enum HubFileModelUndoChange {
     func acceptFileDrop(_ urls: [URL], workspaceID: UUID?, directory: URL?, copy: Bool,
                         insertionOrder: [URL]? = nil, before: URL? = nil,
                         labelOnDrop: HubFinderLabel? = nil, preserveLocalInPlace: Bool = false) -> Bool {
-        guard let index = workspaces.firstIndex(where: { $0.id == workspaceID }), workspaces[index].mode != .recents,
+        guard let index = workspaces.firstIndex(where: { $0.id == workspaceID && !$0.isArchived }), workspaces[index].mode != .recents,
               !urls.isEmpty, urls.count <= Self.maximumReferences, fileOperationsInProgress < 3, !dropUndoInProgress else { return false }
         let files: [URL]
         do { files = try HubDropLabelWork.validated(urls) }
@@ -3574,6 +3667,8 @@ private enum HubFileModelUndoChange {
             if tab.isStagingTab {
                 guard tab.mode == .references, tab.rootPath == nil, tab.id != state.settings.stagingWorkspaceID,
                       tab.id != state.settings.favoriteWorkspaceID else { throw HubFileError.corruptConfig }
+            } else if tab.projectArchived != nil || tab.retainAfterTransfer != nil {
+                throw HubFileError.corruptConfig
             }
             let isShelf = tab.isStagingTab || tab.id == state.settings.stagingWorkspaceID
             if let groups = state.workspaces[index].stagingGroups {

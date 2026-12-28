@@ -30,7 +30,8 @@ struct HubContentFileDropDelegate: DropDelegate {
         hoverPoint?(inside ? info.location : nil)
         guard inside else { return nil }
         let internalDrag = types.first.map { info.hasItemsConforming(to: [$0]) } ?? false
-        return DropProposal(operation: internalDrag && !NSEvent.modifierFlags.contains(.option) ? .move : .copy)
+        let move = internalDrag && HubFileDragState.current?.copyOnly != true && !NSEvent.modifierFlags.contains(.option)
+        return DropProposal(operation: move ? .move : .copy)
     }
     func performDrop(info: DropInfo) -> Bool { perform(at: info.location, providers: info.itemProviders(for: types)) }
     func perform(at point: CGPoint, providers: [NSItemProvider]) -> Bool {

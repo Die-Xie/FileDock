@@ -288,6 +288,7 @@ struct HubSettingsView: View {
                 Toggle(L("收藏"), isOn: Binding(get: { model.settings.resolvedFavoriteShortcutEnabled }, set: { model.setFavoriteShortcutVisible($0) }))
                 Toggle(L("最近使用"), isOn: Binding(get: { model.settings.resolvedRecentShortcutEnabled }, set: { model.setRecentShortcutVisible($0) }))
                 Toggle(L("文件暂存区"), isOn: Binding(get: { model.settings.resolvedStagingEnabled }, set: { model.setStagingEnabled($0) }))
+                Toggle(L("待办"), isOn: Binding(get: { model.settings.resolvedTodoShortcutEnabled }, set: { model.setTodoShortcutVisible($0) }))
                 Toggle("AirDrop", isOn: Binding(get: { model.settings.resolvedAirDropEnabled }, set: { model.settings.airDropEnabled = $0 }))
                 note(L("与面板「＋」菜单同步。关闭入口保留收藏和暂存内容；拖动已显示的图标可调整顺序。"))
             }

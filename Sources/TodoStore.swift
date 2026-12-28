@@ -58,14 +58,16 @@ struct HubTodoAttachment: Codable, Identifiable, Equatable {
     var id = UUID()
     var path: String
     var bookmark: Data?
-    var name: String { URL(fileURLWithPath: path).lastPathComponent }
+    var name: String { (path as NSString).lastPathComponent }
 
     init?(url: URL) {
         guard url.isFileURL else { return nil }
         let url = url.standardizedFileURL
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }
         path = url.path
-        bookmark = try? url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
+        var keys = Set<URLResourceKey>()
+        if #available(macOS 13.3, *) { keys = [.fileIdentifierKey, .volumeUUIDStringKey] }
+        bookmark = try? url.bookmarkData(options: [], includingResourceValuesForKeys: keys, relativeTo: nil)
     }
 
     func resolve() -> URL? {
@@ -73,13 +75,37 @@ struct HubTodoAttachment: Codable, Identifiable, Equatable {
             var stale = false
             if let url = try? URL(resolvingBookmarkData: bookmark, options: [.withoutUI, .withoutMounting],
                                   relativeTo: nil, bookmarkDataIsStale: &stale),
-               FileManager.default.fileExists(atPath: url.path) { return url }
+               FileManager.default.fileExists(atPath: url.path) {
+                if #available(macOS 13.3, *), stale { return Self.recoverOriginal(url, bookmark: bookmark) }
+                return url
+            }
             // A bookmark represents the original item. If it no longer resolves,
             // a different item using its old filename must not be opened.
             return nil
         }
         let url = URL(fileURLWithPath: path)
         return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+
+    // A stale bookmark can resolve by *name* after another file takes the
+    // original path. Only attempt ID lookup on the original local volume.
+    @available(macOS 13.3, *)
+    private static func recoverOriginal(_ url: URL, bookmark: Data) -> URL? {
+        let keys: Set<URLResourceKey> = [.fileIdentifierKey, .volumeUUIDStringKey, .creationDateKey]
+        guard let saved = URL.resourceValues(forKeys: keys, fromBookmarkData: bookmark),
+              let id = saved.fileIdentifier, let volume = saved.volumeUUIDString else { return url }
+        guard let current = try? url.resourceValues(forKeys: keys.union([.volumeIsLocalKey])),
+              current.volumeUUIDString == volume else { return nil }
+        if current.fileIdentifier == id { return url }
+        guard current.volumeIsLocal == true else { return nil }
+        var fs = statfs()
+        var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+        guard statfs(url.path, &fs) == 0, fsgetpath(&buffer, buffer.count, &fs.f_fsid, id) > 0 else { return nil }
+        let original = URL(fileURLWithPath: String(cString: buffer))
+        guard let found = try? original.resourceValues(forKeys: keys),
+              found.volumeUUIDString == volume, found.fileIdentifier == id,
+              saved.creationDate == nil || saved.creationDate == found.creationDate else { return nil }
+        return original
     }
 }
 

@@ -45,14 +45,23 @@ struct HubFileDragPayload {
     // snapshot. nil means unknown; an empty set means every item is a file.
     let folderURLs: Set<URL>?
 
-    init(id: UUID, context: HubFileDragContext, urls: [URL], folderURLs: Set<URL>? = nil) {
+    let sourceTodoID: UUID?
+    let copyOnly: Bool
+
+    init(id: UUID, context: HubFileDragContext, urls: [URL], folderURLs: Set<URL>? = nil,
+         sourceTodoID: UUID? = nil, copyOnly: Bool = false) {
         self.id = id; self.context = context; self.urls = urls
+        self.sourceTodoID = sourceTodoID
+        self.copyOnly = copyOnly
         self.folderURLs = folderURLs.map { Set($0.map(\.standardizedFileURL)) }
     }
 }
 
 enum HubFileDragData {
-    static func sourceOperations(for context: NSDraggingContext, canTrash: Bool) -> NSDragOperation {
+    static func sourceOperations(for context: NSDraggingContext, canTrash: Bool, isFileStack: Bool = false) -> NSDragOperation {
+        // Staging and task stacks can span directories. Protect the originals
+        // in FileDock as well as Finder. Reference edits are destination-local.
+        if isFileStack { return .copy }
         let regular: NSDragOperation = [.copy, .move, .link]
         return context == .outsideApplication && canTrash ? regular.union(.delete) : regular
     }
@@ -91,9 +100,14 @@ enum HubFileDragData {
 /// reuse the source cell. Only a successful native delete result invokes it.
 @MainActor final class HubFileDragCompletion {
     private let urls: [URL]
+    let copyOnly: Bool
     private var onTrash: (([URL]) -> Void)?
     var canTrash: Bool { onTrash != nil }
-    init(urls: [URL], onTrash: (([URL]) -> Void)?) { self.urls = urls; self.onTrash = onTrash }
+    init(urls: [URL], copyOnly: Bool = false, onTrash: (([URL]) -> Void)?) {
+        self.urls = urls
+        self.copyOnly = copyOnly
+        self.onTrash = copyOnly ? nil : onTrash
+    }
     func finish(operation: NSDragOperation) {
         let action = onTrash
         onTrash = nil
@@ -208,6 +222,8 @@ struct HubFileDragBridge: NSViewRepresentable {
     var entryURL: URL
     var context: HubFileDragContext
     var interactionEnabled = true
+    var isFileStack = false
+    var sourceTodoID: UUID?
     var selectedURLs: @MainActor () -> [URL]
     var folderURLsForDrag: @MainActor ([URL]) -> Set<URL>? = { _ in nil }
     var selectEntry: @MainActor () -> Void
@@ -225,6 +241,8 @@ struct HubFileDragBridge: NSViewRepresentable {
         view.entryURL = entryURL
         view.dragContext = self.context
         view.interactionEnabled = interactionEnabled
+        view.isFileStack = isFileStack
+        view.sourceTodoID = sourceTodoID
         if !interactionEnabled { view.cancelPendingInteraction() }
         view.selectedURLs = selectedURLs
         view.folderURLsForDrag = folderURLsForDrag
@@ -240,6 +258,8 @@ struct HubFileDragBridge: NSViewRepresentable {
     final class FileDragView: NSView, NSDraggingSource {
         var entryURL = URL(fileURLWithPath: "/")
         var interactionEnabled = true
+        var isFileStack = false
+        var sourceTodoID: UUID?
         var dragContext = HubFileDragContext(workspaceID: nil, directory: nil)
         var selectedURLs: (@MainActor () -> [URL])?
         var folderURLsForDrag: (@MainActor ([URL]) -> Set<URL>?)?
@@ -248,9 +268,14 @@ struct HubFileDragBridge: NSViewRepresentable {
         var onOpen: (@MainActor () -> Void)?
         var onTrash: (@MainActor ([URL]) -> Void)?
         private struct Press {
+            enum Source {
+                case cell(HubFileDragPayload)
+                case deferred(@MainActor () -> [URL], todoID: UUID?, stack: Bool)
+            }
             let event: NSEvent
             let entryURL: URL
-            let payload: HubFileDragPayload
+            let context: HubFileDragContext
+            let source: Source
         }
         private var press: Press?
         private var activeID: UUID?
@@ -292,31 +317,69 @@ struct HubFileDragBridge: NSViewRepresentable {
                   window.attachedSheet == nil, Self.activeSource == nil,
                   HubFileDragData.contains(convert(event.locationInWindow, from: nil), bounds: bounds, visibleRect: visibleRect) else { return }
             window.makeFirstResponder(self)
-            let urls = HubFileDragData.urls(for: entryURL, selection: selectedURLs?() ?? [])
-            let payload = HubFileDragPayload(id: UUID(), context: dragContext, urls: urls, folderURLs: folderURLsForDrag?(urls))
-            press = Press(event: event, entryURL: entryURL, payload: payload)
+            let source: Press.Source
+            if isFileStack || sourceTodoID != nil {
+                // Capture the resolver, not the entire file batch.
+                // A plain click doesn't need a drag payload, and the resolver
+                // can reject a changed filter before a drag actually starts.
+                guard let selectedURLs else { return }
+                source = .deferred(selectedURLs, todoID: sourceTodoID, stack: isFileStack)
+            } else {
+                source = .cell(dragPayload(for: selectedURLs?() ?? []))
+            }
+            press = Press(event: event, entryURL: entryURL, context: dragContext, source: source)
+        }
+
+        func dragPayload(for selection: [URL], primary: URL? = nil) -> HubFileDragPayload {
+            let entry = primary ?? entryURL
+            // Never fall back to a stale tile path when a bookmark is missing.
+            let valid = sourceTodoID == nil || selection.contains(entry)
+            let urls = valid ? HubFileDragData.urls(for: entry, selection: selection) : []
+            return HubFileDragPayload(id: UUID(), context: dragContext, urls: urls, folderURLs: folderURLsForDrag?(urls),
+                                      sourceTodoID: sourceTodoID, copyOnly: isFileStack)
         }
 
         override func mouseDragged(with event: NSEvent) {
-            guard interactionEnabled, let press, press.payload.context == dragContext,
-                  press.entryURL == entryURL, !press.payload.urls.isEmpty, Self.activeSource == nil else { return }
+            guard interactionEnabled, let press, press.context == dragContext,
+                  press.entryURL == entryURL, Self.activeSource == nil else { return }
             let distance = hypot(event.locationInWindow.x - press.event.locationInWindow.x, event.locationInWindow.y - press.event.locationInWindow.y)
             guard distance >= 5 else { return }
             self.press = nil
             // Moving the second press of a double-click cancels opening; it
             // must not remain pending until the pointer returns to this cell.
             guard press.event.clickCount == 1 else { return }
+            let payload: HubFileDragPayload
+            switch press.source {
+            case .cell(let snapshot):
+                guard !isFileStack, snapshot.sourceTodoID == sourceTodoID else { return }
+                payload = snapshot
+            case .deferred(let resolve, let todoID, let stack):
+                // Task stacks use a stable task identifier while their live
+                // bookmarks can follow renames. Never export that identifier.
+                guard stack == isFileStack, todoID == sourceTodoID else { return }
+                let urls = resolve()
+                guard let first = urls.first, first.isFileURL, todoID != nil || first == entryURL else { return }
+                payload = dragPayload(for: urls, primary: stack ? first : entryURL)
+            }
+            guard !payload.urls.isEmpty else { return }
             selectEntry?()
-            let payload = press.payload
             activeID = payload.id
-            activeCompletion = HubFileDragCompletion(urls: payload.urls, onTrash: onTrash)
+            activeCompletion = HubFileDragCompletion(urls: payload.urls, copyOnly: payload.copyOnly, onTrash: onTrash)
             Self.activeSource = self
             HubFileDragState.begin(payload, source: self)
             let point = convert(press.event.locationInWindow, from: nil)
+            // Reuse the two generic icons for a whole batch. Building a
+            // workspace image per URL stalls the first frame on large drags.
+            func dragIcon(_ type: UTType) -> NSImage {
+                let icon = NSWorkspace.shared.icon(for: type)
+                icon.size = NSSize(width: 40, height: 40)
+                return icon
+            }
+            lazy var folderIcon = dragIcon(.folder)
+            lazy var fileIcon = dragIcon(.data)
             let items = payload.urls.enumerated().map { index, url -> NSDraggingItem in
                 let item = NSDraggingItem(pasteboardWriter: HubFileDragData.pasteboardItem(for: url, sessionID: payload.id))
-                let icon = NSWorkspace.shared.icon(for: url.hasDirectoryPath ? .folder : .data)
-                icon.size = NSSize(width: 40, height: 40)
+                let icon = url.hasDirectoryPath ? folderIcon : fileIcon
                 let offset = CGFloat(min(index, 5)) * 3
                 item.setDraggingFrame(NSRect(x: point.x - 20 + offset, y: point.y - 20 - offset, width: 40, height: 40), contents: icon)
                 return item
@@ -333,7 +396,7 @@ struct HubFileDragBridge: NSViewRepresentable {
             // Clear before calling into SwiftUI: a column click can navigate
             // immediately and dismantle this cell.
             self.press = nil
-            guard activeID == nil, press.payload.context == dragContext, press.entryURL == entryURL,
+            guard activeID == nil, press.context == dragContext, press.entryURL == entryURL,
                   HubFileDragData.contains(convert(event.locationInWindow, from: nil), bounds: bounds, visibleRect: visibleRect) else { return }
             if press.event.clickCount == 2 { onOpen?() }
             else if press.event.clickCount == 1 { onClick?(press.event.modifierFlags) }
@@ -354,7 +417,9 @@ struct HubFileDragBridge: NSViewRepresentable {
         }
 
         func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
-            HubFileDragData.sourceOperations(for: context, canTrash: activeCompletion?.canTrash ?? (onTrash != nil))
+            // Spring navigation can reconfigure this view before the next mask request.
+            return HubFileDragData.sourceOperations(for: context, canTrash: activeCompletion?.canTrash ?? (onTrash != nil),
+                                                     isFileStack: activeCompletion?.copyOnly ?? isFileStack)
         }
         func draggingSession(_ session: NSDraggingSession, willBeginAt screenPoint: NSPoint) {
             guard activeSession == nil || activeSession === session else { return }

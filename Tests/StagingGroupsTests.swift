@@ -10,6 +10,8 @@ import AppKit
         let files = ["A", "B", "C", "D"].map { root.appendingPathComponent($0 + ".txt").standardizedFileURL }
         for file in files { try Data(file.lastPathComponent.utf8).write(to: file) }
         try await stagingTabs(storage: root.appendingPathComponent("tabs.json"), files: files)
+        try await projectLifecycle(storage: root.appendingPathComponent("projects.json"), files: files)
+        try await legacyProjects(storage: root.appendingPathComponent("legacy.json"), files: files)
         try await emptyCards(storage: root.appendingPathComponent("empty.json"), files: files)
         try await cardArrangement(storage: root.appendingPathComponent("arrangement.json"), files: files)
         try await columnPreferences(storage: root.appendingPathComponent("columns.json"), files: files)
@@ -492,8 +494,120 @@ import AppKit
         let copied = try await restored.transferStagedFiles([files[0]], to: destination, copy: true, from: a.id)
         precondition(copied.count == 1 && restored.stagedURLs == [files[0], files[1]])
         restored.selectWorkspace(a.id)
-        precondition(!restored.stagedURLs.contains(files[0]) && restored.stagedURLs.contains(files[1]))
+        precondition(restored.stagingGroupID(for: files[0]) == group && restored.stagedURLs.contains(files[1]))
+        precondition(restored.stagingColumns == layout && restored.currentShelf?.retainsStagedFiles == true)
+        try await step(restored)
+        precondition(!FileManager.default.fileExists(atPath: copied[0].path) && restored.stagingGroupID(for: files[0]) == group)
         precondition(files.allSatisfy { FileManager.default.fileExists(atPath: $0.path) })
+    }
+
+    @MainActor private static func projectLifecycle(storage: URL, files: [URL]) async throws {
+        let model = makeTestModel(storageURL: storage)
+        let root = storage.deletingLastPathComponent()
+        let source = root.appendingPathComponent("Project.txt")
+        try Data("project".utf8).write(to: source)
+        let destination = root.appendingPathComponent("Project export", isDirectory: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        model.openStagingWorkspace()
+        let fixed = model.stagingWorkspace!
+        precondition(!fixed.retainsStagedFiles && !model.setProjectRetainsFiles(fixed.id, enabled: true))
+        precondition(!model.setProjectArchived(fixed.id, archived: true) && !model.convertCollectionToProject(fixed.id))
+        if let favorite = model.favoriteWorkspace { precondition(!model.convertCollectionToProject(favorite.id)) }
+        let collection = model.addWorkspace(name: "Notes", symbol: "pencil", mode: .references, urls: [source, files[1]])!
+        precondition(!model.setProjectArchived(collection.id, archived: true))
+        precondition(model.convertCollectionToProject(collection.id) && model.isStagingRoot)
+        precondition(model.stagedURLs == [source, files[1]] && model.currentShelf?.retainsStagedFiles == true)
+        let editor = model.currentShelf!
+        try await step(model)
+        model.updateWorkspace(editor)
+        precondition(model.selectedWorkspace == collection && !model.isStagingRoot)
+        try await step(model, redo: true)
+        precondition(model.currentShelf?.symbol == collection.symbol && !model.convertCollectionToProject(collection.id))
+        let id = collection.id
+        let group = model.createStagingGroup(named: "Notes", urls: [source])!
+        let layout = HubStagingColumns(count: 2, widths: [3, 2])
+        precondition(model.setStagingColumns(layout))
+        let second = model.addStagingTab(named: "Second")!
+        let shared = model.createStagingGroup(named: "Shared", urls: [source])!
+        let order = model.tabWorkspaces.map(\.id)
+        model.selectWorkspace(id)
+        precondition(model.setProjectArchived(id, archived: true))
+        precondition(model.selectedWorkspaceID == second.id && !model.tabWorkspaces.contains { $0.id == id })
+        try await step(model)
+        precondition(model.selectedWorkspaceID == id && model.archivedProjects.isEmpty)
+        try await step(model, redo: true)
+        model.save()
+
+        let reopened = makeTestModel(storageURL: storage)
+        let archived = reopened.archivedProjects.first!
+        precondition(archived.id == id && archived.stagingColumns == layout && archived.retainsStagedFiles)
+        reopened.selectWorkspace(id)
+        precondition(reopened.selectedWorkspaceID == second.id && !reopened.setProjectRetainsFiles(id, enabled: false))
+        precondition(!reopened.acceptFileDrop([files[2]], workspaceID: id, directory: nil, copy: false))
+        precondition(!reopened.stageFiles([files[2]], in: group, on: id) && !reopened.createDroppedCard([files[2]], on: id))
+        reopened.removeStagedFiles([source], from: id)
+        reopened.setWorkspaceIconOnly(id: id, enabled: true)
+        reopened.removeWorkspace(id)
+        let blocked = try await reopened.transferStagedFiles([source], to: destination, copy: false, from: id)
+        precondition(blocked.isEmpty && reopened.archivedProjects == [archived])
+        let moved = try await reopened.transferStagedFiles([source], to: destination, copy: false)
+        precondition(moved.count == 1 && reopened.stagingGroupID(for: moved[0]) == shared)
+        precondition(reopened.archivedProjects.first?.referencePaths == [moved[0].path, files[1].path])
+        try await step(reopened)
+        precondition(reopened.stagingGroupID(for: source) == shared && reopened.archivedProjects == [archived])
+        try await step(reopened, redo: true)
+        precondition(reopened.setProjectArchived(id, archived: false))
+        precondition(reopened.selectedWorkspaceID == id && reopened.tabWorkspaces.map(\.id) == order)
+        precondition(reopened.stagingGroupID(for: moved[0]) == group && reopened.stagingColumns == layout)
+        reopened.removeStagedFiles(moved)
+        precondition(reopened.stagingGroups.isEmpty && FileManager.default.fileExists(atPath: moved[0].path))
+        try await step(reopened)
+        reopened.settings.removeEmptyStagingGroups = false
+        reopened.removeStagedFiles(moved)
+        precondition(reopened.stagingGroups.first?.id == group && reopened.stagingGroups.first?.paths.isEmpty == true)
+        print("PASS: project conversion, archive visibility, stale actions, linked moves, restore and explicit removal")
+    }
+
+    @MainActor private static func legacyProjects(storage: URL, files: [URL]) async throws {
+        let model = makeTestModel(storageURL: storage)
+        model.openStagingWorkspace()
+        let pinned = model.stagingWorkspace!.id
+        let id = model.addStagingTab(named: "Legacy")!.id
+        let group = model.createStagingGroup(named: "Legacy", urls: [files[0]])!
+        model.save()
+        var payload = try JSONSerialization.jsonObject(with: Data(contentsOf: storage)) as! [String: Any]
+        var records = payload["workspaces"] as! [[String: Any]]
+        let tabIndex = records.firstIndex { $0["id"] as? String == id.uuidString }!
+        let pinnedIndex = records.firstIndex { $0["id"] as? String == pinned.uuidString }!
+        records[tabIndex]["retainAfterTransfer"] = nil
+        payload["workspaces"] = records
+        try model.importConfiguration(data: JSONSerialization.data(withJSONObject: payload))
+        precondition(model.currentShelf?.retainsStagedFiles == false && model.archivedProjects.isEmpty)
+        for key in ["projectArchived", "retainAfterTransfer"] {
+            var corrupt = records
+            corrupt[pinnedIndex][key] = true
+            payload["workspaces"] = corrupt
+            do {
+                try model.importConfiguration(data: JSONSerialization.data(withJSONObject: payload))
+                preconditionFailure("Pinned tray must reject project-only options")
+            } catch HubFileError.corruptConfig {}
+        }
+        let destination = storage.deletingLastPathComponent().appendingPathComponent("Legacy export", isDirectory: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        let copied = try await model.transferStagedFiles([files[0]], to: destination, copy: true)
+        precondition(copied.count == 1 && model.stagedURLs.isEmpty && model.stagingGroups.isEmpty)
+        try await step(model)
+        precondition(model.stagingGroupID(for: files[0]) == group)
+        precondition(model.setProjectRetainsFiles(id, enabled: true))
+        try await step(model)
+        precondition(model.currentShelf?.retainsStagedFiles == false)
+        try await step(model, redo: true)
+        model.save()
+        let restored = makeTestModel(storageURL: storage)
+        precondition(restored.currentShelf?.retainsStagedFiles == true && restored.stagingGroupID(for: files[0]) == group)
+        precondition(restored.setProjectRetainsFiles(id, enabled: false))
+        precondition(restored.currentShelf?.retainsStagedFiles == false)
+        print("PASS: old tray transfer behavior, opt-in, undo/redo, persisted project policy and malformed configuration")
     }
 
     @MainActor private static func step(_ model: HubModel, redo: Bool = false) async throws {

@@ -66,7 +66,8 @@ struct HubWorkspaceFileDropDelegate: DropDelegate {
         guard canActivate() else { loader.exit(id); targeted(false); return DropProposal(operation: .cancel) }
         entered()
         let operation: DropOperation = !acceptsDrop ? .forbidden
-            : movesFiles && info.hasItemsConforming(to: [.fileURL]) && !NSEvent.modifierFlags.contains(.option) ? .move : .copy
+            : movesFiles && HubFileDragState.current?.copyOnly != true &&
+                info.hasItemsConforming(to: [.fileURL]) && !NSEvent.modifierFlags.contains(.option) ? .move : .copy
         return DropProposal(operation: operation)
     }
 

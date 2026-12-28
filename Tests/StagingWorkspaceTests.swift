@@ -8,6 +8,7 @@ import Foundation
         try fm.createDirectory(at: base, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: base) }
         try migrationAndReferenceSafety(base)
+        try await scopedActions(base)
         try importedSelectionAndBlacklistSettings(base)
         try explicitPathAliases(base)
         try await transferSafety(base)
@@ -18,6 +19,57 @@ import Foundation
         try freshAppearanceMetadata(base)
         try await backgroundRefreshSafety(base)
         print("PASS: staging persistence, scope retention, bounded writes, refresh concurrency, appearance metadata, path aliases, reference safety, partial transfers and blacklist settings")
+    }
+
+    @MainActor private static func scopedActions(_ base: URL) async throws {
+        let root = base.appendingPathComponent("scope")
+        let storage = root.appendingPathComponent("config.json")
+        let files = ["初稿/源/main.tex", "修改/源/main.tex", "修改/response.md", "报销/发票.txt"].map {
+            root.appendingPathComponent($0).standardizedFileURL
+        }
+        for url in files {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("fixture".utf8).write(to: url)
+        }
+        let model = makeTestModel(storageURL: storage)
+        model.openStagingWorkspace()
+        let shelf = model.stagingWorkspace!.id
+        let group = model.createStagingGroup(named: "投稿材料", urls: Array(files.prefix(3)))!
+        precondition(model.stageFiles([files[3]]))
+        precondition(Set(model.visibleEntries.compactMap { model.sourceHint(for: $0) }) == ["初稿/源", "修改/源"])
+        model.search = "response"
+        let confirmed = model.stagingActionURLs
+        precondition(confirmed == [files[2]] && model.shortcutShareURLs == confirmed)
+        model.selectedIDs = [files[3]]
+        precondition(model.shortcutShareURLs.isEmpty, "A hidden selection cannot expand the scope")
+        model.search = "no match"
+        precondition(model.stagingActionURLs.isEmpty && model.shortcutShareURLs.isEmpty)
+        let writes = model.configurationWriteCount
+        model.clearStagedFiles()
+        precondition(Set(model.stagedURLs) == Set(files) && model.configurationWriteCount == writes)
+        model.search = "投稿材料"
+        precondition(Set(model.shortcutShareURLs) == Set(files.prefix(3)))
+        model.setFileTypeFilter("md")
+        precondition(model.shortcutShareURLs == confirmed)
+        model.settings.colorLabelFilterEnabled = true
+        model.setColorLabelFilter(.red)
+        precondition(model.stagingActionURLs.isEmpty)
+        model.setColorLabelFilter(nil)
+        model.setFileTypeFilter(nil)
+        precondition(model.renameStagingGroup(group, to: "终稿") && model.visibleEntries.isEmpty)
+        model.search = ""
+        precondition(Set(model.shortcutShareURLs) == Set(files))
+        let other = model.addStagingTab(named: "归档前")!
+        precondition(model.stageFiles(confirmed))
+        model.removeStagedFiles(confirmed, from: shelf)
+        precondition(model.selectedWorkspaceID == other.id && model.stagedURLs == confirmed)
+        precondition(Set(model.fixedStagedURLs) == Set(files).subtracting(confirmed))
+        precondition(model.undoLastFileDrop())
+        let deadline = Date().addingTimeInterval(10)
+        while model.historyBusy && Date() < deadline { try await Task.sleep(nanoseconds: 5_000_000) }
+        let restored = makeTestModel(storageURL: storage)
+        precondition(Set(restored.fixedStagedURLs) == Set(files))
+        precondition(files.allSatisfy { FileManager.default.fileExists(atPath: $0.path) })
     }
 
     @MainActor private static func importedSelectionAndBlacklistSettings(_ base: URL) throws {
